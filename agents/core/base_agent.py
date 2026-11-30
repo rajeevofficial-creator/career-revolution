@@ -27,6 +27,7 @@ _DOM_EXTRACT_JS = """
 () => {
     const sel = [
         'input:not([type="hidden"]):not([type="submit"]):not([type="button"])',
+        'input[type="file"]',
         'select',
         'textarea',
         '[role="combobox"]',
@@ -35,6 +36,12 @@ _DOM_EXTRACT_JS = """
         '[contenteditable="true"]',
         'button:not([data-cr-nav])',
         'a[role="button"]',
+        'a[href*="apply" i]',
+        'a[id*="apply" i]',
+        'span.rcmSaveButton',
+        'span[id$="_submitBtn"]',
+        'span[id$="_attachIcon"]',
+        '.addAttachments',
         'input[type="submit"]',
         'input[type="button"]',
     ].join(', ');
@@ -54,10 +61,15 @@ _DOM_EXTRACT_JS = """
             const lblEl = document.getElementById(lblId);
             if (lblEl) return lblEl.textContent.trim();
         }
-        // 4. Nearest ancestor label
+        // 4. Nearest ancestor label or Workday/ATS formField container label
         let p = el.parentElement;
         for (let i = 0; i < 4 && p; i++, p = p.parentElement) {
             if (p.tagName === 'LABEL') return p.textContent.replace(el.textContent, '').trim();
+        }
+        const ff = el.closest('[data-automation-id^="formField"], .form-group, .rcmFormSection');
+        if (ff) {
+            const ffLbl = ff.querySelector('label');
+            if (ffLbl) return ffLbl.textContent.trim();
         }
         // 5. Placeholder / name
         return el.placeholder || el.name || '';
@@ -65,13 +77,34 @@ _DOM_EXTRACT_JS = """
 
     const fields = [];
     let count = 0;
+    document.querySelectorAll('[data-cr-id]').forEach(el => el.removeAttribute('data-cr-id'));
+    const ignoreDaids = new Set([
+        'utilityMenuButton', 'utilityButtonSignIn', 'hammyMenuIcon',
+        'backToJobPosting', 'accessibilitySkipToMainContent', 'logoLink',
+        'legalNoticeDeclineButton', 'beecatcher', 'LINKED_IN_charm',
+        'FACEBOOK_charm', 'TWITTER_charm', 'INSTAGRAM_charm', 'YOUTUBE_charm'
+    ]);
     document.querySelectorAll(sel).forEach(el => {
+        const daid = el.getAttribute('data-automation-id') || '';
+        if (ignoreDaids.has(daid) || daid.startsWith('navigationItem-')) return;
         const rect = el.getBoundingClientRect();
-        if (rect.width === 0 || rect.height === 0) return;
-        if (rect.top < -50 || rect.top > window.innerHeight + 50) return;
+        const isFile = el.tagName === 'INPUT' && el.type === 'file';
+        if (!isFile && (rect.width === 0 || rect.height === 0)) return;
+        // Include elements across the entire document regardless of current scroll position
+        if (!isFile && (rect.top < -4500 || rect.top > 4500)) return;
 
         count++;
         el.setAttribute('data-cr-id', count);
+
+        let rawVal = '';
+        if (el.tagName === 'SELECT') {
+            const selOpt = el.options && el.selectedIndex >= 0 ? el.options[el.selectedIndex] : null;
+            rawVal = (selOpt && selOpt.text ? selOpt.text : el.value) || '';
+        } else if (el.type === 'password') {
+            rawVal = el.value ? '(filled)' : '';
+        } else {
+            rawVal = el.value || '';
+        }
 
         fields.push({
             id:          count,
@@ -80,7 +113,7 @@ _DOM_EXTRACT_JS = """
             label:       getLabel(el),
             placeholder: el.placeholder || '',
             name:        el.name || '',
-            value:       el.value ? '(filled)' : '',
+            value:       rawVal.trim().slice(0, 80),
             required:    el.required || el.getAttribute('aria-required') === 'true',
             text:        (el.innerText || el.textContent || '').trim().slice(0, 80),
         });
@@ -140,14 +173,16 @@ class BaseAgent:
     def __init__(self, llm: Optional[LLMBridge] = None, provider: Optional[str] = None):
         if llm:
             self.llm = llm
-        elif provider:
-            from app.config import settings
-            self.llm = LLMBridge(
-                provider=provider,
-                gemini_api_key=getattr(settings, "gemini_api_key", None),
-                anthropic_api_key=getattr(settings, "anthropic_api_key", None),
-            )
         else:
+            # `provider` is accepted for call-site compatibility but ignored:
+            # routing is fixed (DeepSeek for text, Gemini for vision) so that
+            # spend is attributable. Honouring it would reintroduce the
+            # per-call provider choice the policy exists to remove.
+            if provider:
+                logging.getLogger(__name__).debug(
+                    f"BaseAgent: ignoring provider={provider!r}; routing is fixed "
+                    f"(DeepSeek text / Gemini vision)."
+                )
             self.llm = build_bridge_from_settings()
         self.logger = logging.getLogger(self.__class__.__name__)
         # Lightweight session counters for cost awareness
@@ -218,10 +253,13 @@ class BaseAgent:
         lines = []
         for f in fields:
             req = " required" if f.get("required") else ""
-            val = "  (already filled)" if f.get("value") else ""
+            raw_v = f.get("value") or ""
+            val = f"  current_value=\"{raw_v}\"" if raw_v else ""
+            lbl_or_txt = f.get("label") or f.get("text") or f.get("placeholder") or f.get("name") or ""
+            txt_hint = f"  text=\"{f.get('text')}\"" if (f.get("text") and f.get("text") != lbl_or_txt) else ""
             lines.append(
-                f"[{f['id']}] {f['tag']}/{f['type']}  \"{f['label'] or f['placeholder'] or f['name']}\""
-                f"  placeholder=\"{f['placeholder']}\"{req}{val}"
+                f"[{f['id']}] {f['tag']}/{f['type']}  \"{lbl_or_txt}\""
+                f"{txt_hint}  placeholder=\"{f['placeholder']}\"{req}{val}"
             )
         return "\n".join(lines) if lines else "(no interactive elements found)"
 

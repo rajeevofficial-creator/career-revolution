@@ -43,8 +43,8 @@ async def test_workflow():
         # Verify jobs in DB
         jobs = db.query(JobOpportunity).filter(JobOpportunity.user_id == user.id).all()
         print(f"Verified {len(jobs)} job opportunities in database for this user.")
-        for j in sorted(jobs, key=lambda x: x.relevance_score or 0, reverse=True)[:3]:
-            print(f" - [{j.relevance_score}] {j.title} at {j.company}")
+        for j in sorted(jobs, key=lambda x: x.alignment_score or 0, reverse=True)[:3]:
+            print(f" - [{j.alignment_score}] {j.title} at {j.company}")
             print(f"   URL: {j.application_url}")
 
     except Exception as e:

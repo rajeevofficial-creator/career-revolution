@@ -3,7 +3,7 @@ Pydantic schemas for Career Revolution API.
 """
 
 from pydantic import BaseModel, EmailStr, Field, validator
-from typing import Optional, List
+from typing import Optional, List, Dict, Any
 from datetime import datetime, date
 from enum import Enum
 import json
@@ -21,6 +21,10 @@ class SkillCategory(str, Enum):
     SOFT = "soft"
     LANGUAGE = "language"
     CERTIFICATION = "certification"
+    LEADERSHIP = "leadership"
+    EXECUTIVE = "executive"
+    GOVERNANCE = "governance"
+    OTHER = "other"
 
 class ProficiencyLevel(str, Enum):
     BEGINNER = "beginner"
@@ -62,6 +66,7 @@ class UserResponse(UserBase):
     id: int
     is_active: bool
     is_verified: bool
+    is_admin: bool = False
     created_at: datetime
     last_login: Optional[datetime] = None
     
@@ -90,10 +95,14 @@ class ProfileBase(BaseModel):
     nationality: Optional[str] = None
     marital_status: Optional[str] = None
     work_auth: Optional[str] = None
+    gender: Optional[str] = None
+    salutation: Optional[str] = None
+    data_retention: Optional[str] = None
     
     job_types: Optional[List[str]] = None
     work_modes: Optional[List[str]] = None
     experience_level: Optional[str] = None
+    competency_matrix: Optional[List[Dict[str, Any]]] = None
 
 class ProfileResponse(ProfileBase):
     user_id: int
@@ -103,7 +112,7 @@ class ProfileResponse(ProfileBase):
     class Config:
         from_attributes = True
 
-    @validator('job_types', 'work_modes', pre=True)
+    @validator('job_types', 'work_modes', 'competency_matrix', pre=True)
     def parse_json_fields(cls, v):
         if isinstance(v, str):
             try:
@@ -144,10 +153,13 @@ class DocumentResponse(DocumentBase):
 # Skill schemas
 class SkillBase(BaseModel):
     skill_name: str
-    category: Optional[SkillCategory] = None
-    proficiency: Optional[ProficiencyLevel] = None
+    category: Optional[str] = None
+    proficiency: Optional[str] = None
     years_experience: Optional[int] = None
     last_used: Optional[int] = None
+    ontology_level: Optional[int] = 3
+    parent_capability: Optional[str] = None
+    external_uri: Optional[str] = None
 
 class SkillCreate(SkillBase):
     pass
@@ -169,12 +181,23 @@ class ExperienceBase(BaseModel):
     company: str
     position: str
     location: Optional[str] = None
-    start_date: datetime
+    start_date: Optional[datetime] = None
     end_date: Optional[datetime] = None
     is_current: bool = False
     description: Optional[str] = None
     achievements: Optional[str] = None
     skills_used: Optional[List[str]] = None
+    role_progression: Optional[List[Dict[str, Any]]] = None
+    client_engagements: Optional[List[Dict[str, Any]]] = None
+
+    @validator('skills_used', 'role_progression', 'client_engagements', pre=True)
+    def parse_exp_json_fields(cls, v):
+        if isinstance(v, str):
+            try:
+                return json.loads(v)
+            except Exception:
+                return []
+        return v
 
 class ExperienceCreate(ExperienceBase):
     pass
@@ -189,6 +212,8 @@ class ExperienceUpdate(BaseModel):
     description: Optional[str] = None
     achievements: Optional[str] = None
     skills_used: Optional[List[str]] = None
+    role_progression: Optional[List[Dict[str, Any]]] = None
+    client_engagements: Optional[List[Dict[str, Any]]] = None
 
 class ExperienceResponse(ExperienceBase):
     id: int
@@ -327,6 +352,10 @@ class JobSourceResponse(JobSourceBase):
     updated_at: Optional[datetime] = None
     visual_validated: Optional[bool] = None
     validation_notes: Optional[str] = None
+    maturity_level: Optional[str] = None
+    source_role: Optional[str] = None
+    source_role_reason: Optional[str] = None
+    source_role_set_by: Optional[str] = None
     class Config:
         from_attributes = True
     
@@ -354,7 +383,8 @@ class JobOpportunityResponse(BaseModel):
     job_type: Optional[str] = None
     work_mode: Optional[str] = None
     experience_level: Optional[str] = None
-    relevance_score: Optional[int] = None
+    structured_intelligence: Optional[str] = None
+    completeness_score: Optional[int] = 0
     is_live: bool = True
     is_verified: bool = False
     first_seen_at: datetime
@@ -367,7 +397,9 @@ class JobMatchResponse(BaseModel):
     id: int
     user_id: int
     job_opportunity_id: int
-    relevance_score: int
+    # None means "not yet scored" — the only honest way to say that. See
+    # JobMatch.alignment_score in app/models/database.py.
+    alignment_score: Optional[int] = None
     is_verified: bool = False
     match_notes: Optional[str] = None
     created_at: datetime
@@ -404,11 +436,14 @@ class JobApplicationResponse(JobApplicationBase):
     company_name: Optional[str] = None
     city: Optional[str] = None
     job_description: Optional[str] = None
+    structured_intelligence: Optional[str] = None
+    completeness_score: Optional[int] = 0
     
     # Auto-apply feedback loop fields
     intervention_message: Optional[str] = None
     auto_apply_log: Optional[str] = None
     auto_apply_intervention_data: Optional[str] = None
+    grounding_flags: Optional[str] = None
     
     class Config:
         from_attributes = True
@@ -428,19 +463,24 @@ class AutoApplySettingsRequest(BaseModel):
     email_password: Optional[str] = None             # Plaintext on input, encrypted before save
 
     llm_provider: Optional[str] = None               # "gemini" | "claude"
+    action: Optional[str] = None                     # Optional: "test_email" | "clear_all" | "clear_linkedin" | "clear_email"
+    portal_defaults: Optional[Dict[str, Any]] = None # User's standard portal questionnaire defaults
 
 
 class AutoApplySettingsResponse(BaseModel):
-    """Response: usernames shown in plain, passwords masked."""
+    """Response: usernames and decrypted passwords for the authenticated user."""
     configured: bool = False
     linkedin_url: Optional[str] = None
     linkedin_username: Optional[str] = None
     linkedin_password_set: bool = False              # True if a password is stored
+    linkedin_password: Optional[str] = None
 
     email_username: Optional[str] = None
     email_password_set: bool = False                 # True if a password is stored
+    email_password: Optional[str] = None
 
     llm_provider: str = "gemini"                     # Active AI provider for this user
+    portal_defaults: Optional[Dict[str, Any]] = None # User's standard portal questionnaire defaults
 
 
 class AutoApplyAccountCreate(BaseModel):
@@ -457,7 +497,7 @@ class AutoApplyAccountResponse(AutoApplyAccountCreate):
     """Response for portal accounts."""
     id: int
     user_id: int
-    created_at: datetime
+    created_at: Optional[datetime] = None
 
     class Config:
         from_attributes = True

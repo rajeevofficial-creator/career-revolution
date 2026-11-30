@@ -12,14 +12,44 @@ from app.config import settings
 logger = logging.getLogger(__name__)
 
 class SearchResult:
-    """Standardized search result object."""
-    def __init__(self, title: str, url: str, snippet: str, source: str, location: Optional[str] = None, source_db_id: Optional[int] = None):
+    """
+    Standardized search result object.
+
+    `company` is a first-class field. It used to be smuggled through `title`
+    as "Job Title @ Company" and split back out downstream, which meant every
+    generically-scraped listing recorded the *portal* as the employer
+    (135 jobs "at" Jobscout24.ch). Scrapers that genuinely cannot determine
+    the employer must leave it None rather than substituting the source name.
+
+    `description` and `posted_at` are likewise first-class, because several
+    sources hand us both and we were throwing them away. Greenhouse is queried
+    with `?content=true` and returns the entire posting body; Lever returns
+    `descriptionPlain` and `createdAt`; jobs.ch returns `publicationDate`. With
+    nowhere to put any of it, `ingest_jobs` fell back to storing the search
+    *snippet* as the description — which is why 93% of a real 1,528-job
+    database had under 200 characters of posting text.
+
+    `snippet` remains what its name says: a short listing-page teaser, useful
+    for metadata detection. It is not a description and must not be stored as
+    one.
+
+    `posted_at` carries only a real publication date from the source. A scraper
+    that does not know must leave it None; the caller then falls back to crawl
+    time and marks the age estimated rather than exact.
+    """
+    def __init__(self, title: str, url: str, snippet: str, source: str,
+                 location: Optional[str] = None, source_db_id: Optional[int] = None,
+                 company: Optional[str] = None, description: Optional[str] = None,
+                 posted_at: Optional[Any] = None):
         self.title = title
         self.url = url
         self.snippet = snippet
         self.source = source
         self.location = location
         self.source_db_id = source_db_id
+        self.company = company
+        self.description = description
+        self.posted_at = posted_at
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -28,7 +58,10 @@ class SearchResult:
             "snippet": self.snippet,
             "source": self.source,
             "location": self.location,
-            "source_db_id": self.source_db_id
+            "source_db_id": self.source_db_id,
+            "company": self.company,
+            "description": self.description,
+            "posted_at": self.posted_at.isoformat() if self.posted_at else None,
         }
 
 class DiscoveryEngine:

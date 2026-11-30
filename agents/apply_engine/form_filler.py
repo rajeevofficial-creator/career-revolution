@@ -27,6 +27,74 @@ from typing import Any, Dict, List, Optional, Tuple
 from agents.core.base_agent import BaseAgent
 from agents.core.llm_bridge import LLMTier
 from agents.apply_engine.page_analyst import PageAnalysis
+from app.services.portal_answers import (
+    choose_option, history_field_kind, history_value_supported, is_personal_question,
+    targets_for_question, to_iso_date,
+)
+
+
+_QUESTION_LABEL_JS = """el => {
+    let q = el.getAttribute('aria-label') || '';
+    let own = '';
+    if (el.id) {
+        const l = document.querySelector(`label[for="${CSS.escape(el.id)}"]`);
+        if (l) { own = (l.innerText || '').trim(); q += ' ' + own; }
+    }
+    if (!own && el.closest('label')) own = (el.closest('label').innerText || '').trim();
+    const box = el.closest('fieldset, [role="radiogroup"], [data-automation-id*="formField"], .form-group');
+    if (box) {
+        const lg = box.querySelector('legend, label');
+        if (lg) q += ' ' + (lg.innerText || '');
+    }
+    q += ' ' + (el.name || '') + ' ' + (el.getAttribute('placeholder') || '');
+    return [q.slice(0, 400), own.slice(0, 120)];
+}"""
+
+
+async def _pick_from_locator(loc, targets, limit: int = 80) -> Optional[str]:
+    """Click the option in `loc` that answers `targets`; None if none does.
+
+    Never clicks an option because it is first (app/services/portal_answers.py)."""
+    try:
+        cnt = min(await loc.count(), limit)
+        texts = [((await loc.nth(i).inner_text()) or "").strip() for i in range(cnt)]
+    except Exception:
+        return None
+    idx = choose_option(targets, texts)
+    if idx is None:
+        return None
+    await loc.nth(idx).click(force=True)
+    return texts[idx]
+
+
+_VISIBLE_LISTBOX_OPTIONS_JS = """() => {
+    const lbs = Array.from(document.querySelectorAll('[role="listbox"], ul[role="listbox"]'))
+        .filter(lb => {
+            const daid = (lb.getAttribute('data-automation-id') || '').toLowerCase();
+            return !daid.includes('selecteditem') && lb.offsetParent !== null && lb.getBoundingClientRect().height > 0;
+        });
+    const out = [];
+    for (const lb of lbs) {
+        for (const o of lb.querySelectorAll('[role="option"], li')) {
+            if (o.offsetParent !== null && o.getBoundingClientRect().height > 0) out.push(o);
+        }
+    }
+    window.__crListboxOpts = out;
+    return out.map(o => (o.innerText || '').trim());
+}"""
+
+
+async def pick_from_visible_listbox(page, targets) -> Optional[str]:
+    """Choose from the open [role=listbox] by profile targets; None if no option answers."""
+    try:
+        texts = await page.evaluate(_VISIBLE_LISTBOX_OPTIONS_JS)
+    except Exception:
+        return None
+    idx = choose_option(targets, texts or [])
+    if idx is None:
+        return None
+    await page.evaluate("i => window.__crListboxOpts && window.__crListboxOpts[i] && window.__crListboxOpts[i].click()", idx)
+    return texts[idx]
 
 
 logger = logging.getLogger(__name__)
@@ -58,10 +126,17 @@ INSTRUCTIONS:
 - For CLICK targets (Next/Submit/Review buttons), use action "CLICK".
 - Prefer to fill fields in top-to-bottom order (ascending id).
 - NEVER invent data not present in the user profile. Leave field blank if unknown.
+- For portal registration or login password fields (including 'Confirm Password' or 'Verify Password'), use `portal_password` from the user profile.
+- For portal username/email fields, use `portal_username` or `email` from the user profile.
 - If a dropdown asks about work authorization, choose the most appropriate
   "Yes" / authorised option.
+- If a dropdown/radio asks about requiring visa sponsorship, prior employment at the company, relatives at the company, government official status, or conflicts of interest, choose "No".
+- For Notice Period / Availability: use `notice_period_dropdown` (e.g. "2 Months") for dropdowns, or `notice_period` (e.g. "2 months (can be mutually decided)") for free-text fields.
+- For Salary Expectations: if the field is NOT required (`required=False`), SKIP it (leave blank!). If the salary field IS required (`required=True`): use `salary_statement` ("Aligned to market as per the role") if free-text statements are accepted; use `salary_range_chf` ("200,000 - 250,000") if a numeric range is requested; or use `salary_single_chf` ("220000") if a single number is required.
+- For Gender / Salutation: use `gender` ("Male") and `salutation` ("Mr").
+- For "How did you hear about us?" / Referral Source: use `referral_source` ("LinkedIn").
 - If a field asks years of experience, compute from the profile's experience list.
-- Ignore already-filled fields.
+- PORTAL PROFILE SYNC RULE: Returning company portals often pre-fill saved candidate profile fields from an older application (e.g., old work permit/citizenship status, old city/address, old phone, or old notice period). Inspect `current_value` on every pre-filled field: if `current_value` already matches the user's current profile, SKIP it; if `current_value` is outdated or contradicts the user's current profile (for example, `work_authorization`, `nationality`, `location`, `phone`, `notice_period`, `desired_job_title`), OVERWRITE it with the latest value from USER PROFILE!
 
 Return ONLY valid JSON:
 {{
@@ -92,12 +167,39 @@ async def _human_delay(min_ms: int = 300, max_ms: int = 1200):
 
 
 async def _type_human(page, element, text: str):
-    """Type text character-by-character with realistic delays."""
-    await element.scroll_into_view_if_needed()
-    await element.click()
-    await asyncio.sleep(random.uniform(0.1, 0.3))
-    await element.fill("")  # clear first
-    await element.type(text, delay=random.randint(40, 110))
+    """Type text reliably without hanging on Workday sticky footers or floating menu popups."""
+    try:
+        await page.evaluate("el => el.scrollIntoView({block: 'center', inline: 'nearest'})", element)
+    except Exception:
+        pass
+    # Dismiss any leftover Workday floating selectinput popup before clicking the next input
+    try:
+        open_menu = await page.query_selector('[data-automation-id="menuItem"], [data-automation-id="promptOption"]')
+        if open_menu and await open_menu.is_visible():
+            await page.keyboard.press("Escape")
+            await asyncio.sleep(0.2)
+    except Exception:
+        pass
+    role_attr = (await element.get_attribute("role") or "").lower()
+    daid_attr = (await element.get_attribute("data-automation-id") or "").lower()
+    if role_attr == "spinbutton" or "datesection" in daid_attr:
+        # Workday date spinbuttons (MM / DD / YYYY) already filled deterministically or via JS focus — never call ElementHandle.click() or .fill("")!
+        val_clean = str(text).strip()
+        if val_clean.isdigit():
+            await page.evaluate("el => { el.scrollIntoView({block: 'center'}); el.focus(); if (el.select) el.select(); }", element)
+            await asyncio.sleep(0.12)
+            await page.keyboard.type(val_clean.zfill(2) if len(val_clean) == 1 else val_clean, delay=45)
+        return
+    try:
+        await element.click(force=True, timeout=3000)
+    except Exception:
+        await page.evaluate("el => el.focus()", element)
+    await asyncio.sleep(random.uniform(0.1, 0.25))
+    try:
+        await element.fill("")
+        await element.type(text, delay=random.randint(35, 85))
+    except Exception:
+        await page.evaluate("([el, val]) => { el.value = val; el.dispatchEvent(new Event('input', {bubbles:true})); el.dispatchEvent(new Event('change', {bubbles:true})); }", [element, text])
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -121,6 +223,7 @@ class FormFiller(BaseAgent):
         user_profile: Dict[str, Any],
         log: List[str],
         force_vision: bool = False,
+        skip_navigation: bool = False,
     ) -> Dict[str, Any]:
         """
         Survey this form step and execute all field assignments.
@@ -132,9 +235,21 @@ class FormFiller(BaseAgent):
 
         # ── 1. Survey (plan all actions for this step) ────────────────────────
         plan = await self._survey(page, analysis, user_profile, dom_ctx, url, force_vision)
+        # Model output is validated, never trusted for shape: a bare JSON list
+        # crashed the whole run ("'list' object has no attribute 'get'", EY #5).
+        if isinstance(plan, list):
+            plan = {"actions": [a for a in plan if isinstance(a, dict)], "confidence": 50}
+        elif not isinstance(plan, dict):
+            plan = {"error": f"unusable survey output ({type(plan).__name__})"}
         if "error" in plan:
             log.append(f"Survey failed: {plan['error']}")
-            return {"filled": 0, "navigated": False, "needs_vision": True}
+            return {
+                "filled": 0,
+                "navigated": False,
+                "needs_vision": not bool(plan.get("llm_refused")),
+                "llm_refused": bool(plan.get("llm_refused")),
+                "error": plan.get("error"),
+            }
 
         log.append(f"Form survey: {plan.get('step_summary', '?')} — {len(plan.get('actions', []))} actions planned (confidence {plan.get('confidence', 0)}%)")
 
@@ -148,9 +263,10 @@ class FormFiller(BaseAgent):
 
         # ── 3. Handle navigation button ───────────────────────────────────────
         navigated = False
-        nav = plan.get("navigation_action", {})
-        if nav and nav.get("element_id"):
-            navigated = await self._click_navigation(page, nav, log)
+        if not skip_navigation:
+            nav = plan.get("navigation_action", {})
+            if nav and nav.get("element_id"):
+                navigated = await self._click_navigation(page, nav, log)
 
         log.append(f"Fill step complete: {filled} fields filled, navigated={navigated}")
         return {
@@ -178,7 +294,7 @@ class FormFiller(BaseAgent):
 
         prompt = _SURVEY_PROMPT.format(
             profile_json=profile_json[:3000],
-            dom_context=dom_ctx[:2500],
+            dom_context=dom_ctx[:6500],
             step_label=analysis.step_label or "Form Step",
             url=url,
         )
@@ -213,6 +329,20 @@ class FormFiller(BaseAgent):
             return False
 
         element = await page.query_selector(f'[data-cr-id="{el_id}"]')
+        if not element and not el_id.isdigit():
+            # Fallback if LLM returned a semantic field name/id (e.g. "email", "password", "verifyPassword") instead of numeric data-cr-id
+            for fb_sel in [
+                f'input[data-automation-id="{el_id}"]:visible',
+                f'input[name="{el_id}"]:visible',
+                f'input#{el_id}:visible',
+                f'[data-automation-id="{el_id}"]:visible',
+            ]:
+                try:
+                    element = await page.query_selector(fb_sel)
+                    if element:
+                        break
+                except Exception:
+                    continue
         if not element:
             log.append(f"  [{el_id}] not found on page ({reason})")
             return False
@@ -222,27 +352,215 @@ class FormFiller(BaseAgent):
             if not visible:
                 return False
 
+            # ── Profile authority over the model (§0.13) ─────────────────────
+            # The LLM sees the profile but can still infer ("Mr, so Male").
+            # For personal-fact questions the profile decides, in code.
+            try:
+                q_label, own_label = await element.evaluate(_QUESTION_LABEL_JS)
+            except Exception:
+                q_label, own_label = "", ""
+            if is_personal_question(q_label):
+                prof_targets = targets_for_question(q_label, user_profile)
+                if not prof_targets:
+                    log.append(f"  [{el_id}] refused model answer '{str(value)[:30]}' for a personal question the profile does not answer ({q_label.strip()[:60]}) — left for you")
+                    return False
+                if action == "SELECT":
+                    value = prof_targets[0]
+                elif action == "CHECK" and own_label and choose_option(prof_targets, [own_label]) is None:
+                    log.append(f"  [{el_id}] refused to tick '{own_label[:30]}': profile says {prof_targets[0]!r}")
+                    return False
+
+            # Work-history rows: only the profile's own employers, titles and years.
+            hist_kind = history_field_kind(q_label)
+            if hist_kind and action in ("TYPE", "SELECT") and value and \
+                    not history_value_supported(hist_kind, str(value), user_profile.get("work_history")):
+                log.append(f"  [{el_id}] refused '{str(value)[:40]}' for work-history {hist_kind} — not in the profile's work history ({q_label.strip()[:50]})")
+                return False
+
             if action == "TYPE":
                 if not value:
                     return False
+                val_str = str(value).strip()
+                cls_attr = (await element.get_attribute("class") or "").lower()
+                uxi_type = (await element.get_attribute("data-uxi-widget-type") or "").lower()
+                if uxi_type == "selectinput":
+                    # Workday searchable multiselect input (e.g. 'How Did You Hear About Us?', 'Country Phone Code', 'Type to Add Skills')
+                    # For single-select fields (like Country Phone Code), skip if already populated; for multi-tag 'skills' fields, allow up to 6 tags!
+                    pill_count = await page.evaluate(
+                        """(el) => {
+                            const container = el.closest('[data-uxi-widget-type="multiselect"]') || el.closest('[data-automation-id*="formField"]') || el.parentElement?.parentElement?.parentElement;
+                            return container ? container.querySelectorAll('[data-automation-id="selectedItem"]').length : 0;
+                        }""",
+                        element,
+                    )
+                    is_multi_skill = "skill" in reason.lower()
+                    if (not is_multi_skill and pill_count > 0) or (is_multi_skill and pill_count >= 6):
+                        log.append(f"  [{el_id}] Workday selectinput already has {pill_count} selection(s) — keeping it ({reason})")
+                        return True
+                    await page.evaluate("el => el.scrollIntoView({block: 'center'})", element)
+                    await element.click(force=True, timeout=3000)
+                    await _human_delay(300, 600)
+                    await element.fill(val_str)
+                    await page.keyboard.press("Enter")
+                    await _human_delay(800, 1300)
+                    prompt_loc = page.locator('[data-automation-id="activeListContainer"] [data-automation-id="promptOption"]:visible, [role="listbox"] [data-automation-id="promptOption"]:visible, [data-automation-id="menuItem"]:visible')
+                    picked = await _pick_from_locator(prompt_loc, [val_str])
+                    await _human_delay(300, 500)
+                    await page.keyboard.press("Escape")
+                    if not picked:
+                        log.append(f"  [{el_id}] no Workday option matches '{val_str}' — left unselected ({reason})")
+                        return False
+                    log.append(f"  [{el_id}] selected Workday selectinput: '{picked}' ({reason})")
+                    return True
+                if "rcmpaginatedselectinput" in cls_attr:
+                    curr_sf = (await element.get_attribute("value") or await element.input_value() or "").strip()
+                    clean_t = val_str.rstrip(".").strip()
+                    if curr_sf and "select" not in curr_sf.lower() and curr_sf.lower() != "no selection":
+                        if choose_option([val_str], [curr_sf]) is not None:
+                            log.append(f"  [{el_id}] SF combobox already matches '{curr_sf}' — keeping it ({reason})")
+                            return True
+                        log.append(f"  [{el_id}] Portal Sync: updating outdated SF combobox '{curr_sf}' -> '{val_str}' ({reason})")
+                    # SAP SuccessFactors paginated autocomplete combobox: type target (without trailing '.') to filter paginated list, then click visible li.sf-list-item
+                    await page.evaluate("el => el.scrollIntoView({block: 'center'})", element)
+                    await element.click(force=True, timeout=3000)
+                    await _human_delay(300, 500)
+                    await element.fill("")
+                    await element.type(clean_t, delay=40)
+                    await _human_delay(700, 1100)
+                    sf_opts = page.locator('li.sf-list-item:visible, li.globalMenuItem:visible, .fd-list__item:visible, [role="option"]:visible')
+                    picked_sf = await _pick_from_locator(sf_opts, [val_str])
+                    await _human_delay(300, 500)
+                    if not picked_sf:
+                        await page.keyboard.press("Escape")
+                        log.append(f"  [{el_id}] no SF option matches '{val_str}' — left unselected ({reason})")
+                        return False
+                    log.append(f"  [{el_id}] selected SF paginated combobox: '{picked_sf}' ({reason})")
+                    return True
+
+                # Native date inputs: keystrokes in a locale-formatted field garble the
+                # value (Bertschi: an ISO date typed key by key came out with a 5-digit year). Set ISO directly.
+                in_type = ((await element.get_attribute("type")) or "").lower()
+                if in_type in ("date", "datetime-local"):
+                    iso = to_iso_date(str(value))
+                    if not iso:
+                        log.append(f"  [{el_id}] not a date the field can take: '{str(value)[:20]}' ({reason})")
+                        return False
+                    await element.fill(iso)
+                    log.append(f"  [{el_id}] set date: '{iso}' ({reason})")
+                    return True
                 await _type_human(page, element, str(value))
-                log.append(f"  [{el_id}] typed: '{str(value)[:40]}' ({reason})")
+                # If the input is an autocomplete / tag-picker (e.g. Softfactors 'Nationalities' or select2/ui-select),
+                # click any matching dropdown option or press ArrowDown+Enter so the selection commits!
+                try:
+                    # .select-dropdown-optgroup-option: Angular oi-select (ETH/Softfactors 'Nationalities')
+                    ac_opt = page.locator('.ui-select-choices-row:visible, .select2-results__option:visible, .autocomplete-suggestion:visible, ul.dropdown-menu li a:visible, [role="option"]:visible, .select-dropdown-optgroup-option:visible, .select-dropdown li:visible')
+                    if await ac_opt.count() > 0:
+                        if not await _pick_from_locator(ac_opt, [str(value)], limit=15):
+                            log.append(f"  [{el_id}] no suggestion matches '{str(value)[:40]}' — not committing a guess")
+                        await _human_delay(250, 450)
+                except Exception:
+                    pass
+                try:
+                    is_secret = (await element.get_attribute("type") or "").lower() == "password"
+                except Exception:
+                    is_secret = False
+                shown = "••••••" if is_secret or "password" in (reason or "").lower() else str(value)[:40]
+                log.append(f"  [{el_id}] typed: '{shown}' ({reason})")
                 return True
 
             elif action == "SELECT":
                 if not value:
                     return False
+                val_str = str(value).strip()
                 try:
-                    await element.select_option(value=str(value))
+                    await element.select_option(value=val_str, timeout=2500)
+                    log.append(f"  [{el_id}] selected by value: '{val_str}' ({reason})")
+                    return True
                 except Exception:
-                    # Fallback: try matching by label text
                     try:
-                        await element.select_option(label=str(value))
-                    except Exception as e:
-                        log.append(f"  [{el_id}] SELECT fallback failed: {e}")
+                        await element.select_option(label=val_str, timeout=2500)
+                        log.append(f"  [{el_id}] selected by label: '{val_str}' ({reason})")
+                        return True
+                    except Exception:
+                        # Profile-driven match on <select> options (exact -> alias -> whole token).
+                        try:
+                            opt_texts = await element.evaluate("el => el.options ? Array.from(el.options).map(o => (o.text || o.value || '').trim()) : null")
+                            if opt_texts:
+                                m_idx = choose_option([val_str], opt_texts)
+                                if m_idx is not None:
+                                    await element.evaluate(
+                                        "(el, i) => { el.selectedIndex = i; el.dispatchEvent(new Event('change', { bubbles: true })); }",
+                                        m_idx,
+                                    )
+                                    log.append(f"  [{el_id}] selected via match: '{opt_texts[m_idx]}' for '{val_str}' ({reason})")
+                                    return True
+                        except Exception as e:
+                            log.append(f"  [{el_id}] SELECT match error: {e}")
+                        log.append(f"  [{el_id}] SELECT fallback failed for '{val_str}'")
+                        # Check if it's a custom combobox input or Workday button[aria-haspopup="listbox"] / selectinput that LLM targeted with SELECT
+                        cls_attr = (await element.get_attribute("class") or "").lower()
+                        uxi_type = (await element.get_attribute("data-uxi-widget-type") or "").lower()
+                        tag_name = await element.evaluate("e => e.tagName.toLowerCase()")
+                        aria_popup = (await element.get_attribute("aria-haspopup") or "").lower()
+                        if uxi_type == "selectinput" or aria_popup == "listbox" or tag_name == "button" or "rcmpaginatedselectinput" in cls_attr or tag_name == "input":
+                            if "rcmpaginatedselectinput" in cls_attr:
+                                curr_sf = (await element.get_attribute("value") or await element.input_value() or "").strip()
+                                clean_t_chk = val_str.rstrip(".").strip().lower()
+                                if curr_sf and "select" not in curr_sf.lower() and curr_sf.lower() != "no selection":
+                                    if choose_option([val_str], [curr_sf]) is not None:
+                                        log.append(f"  [{el_id}] SF combobox already matches '{curr_sf}' — keeping it ({reason})")
+                                        return True
+                                    log.append(f"  [{el_id}] Portal Sync: updating outdated SF combobox '{curr_sf}' -> '{val_str}' ({reason})")
+                            clean_t = val_str.rstrip(".").strip()
+                            await page.evaluate("el => el.scrollIntoView({block: 'center'})", element)
+                            await element.click(force=True, timeout=3000)
+                            await _human_delay(400, 700)
+                            if "rcmpaginatedselectinput" in cls_attr:
+                                try:
+                                    await element.fill("")
+                                    await element.type(clean_t, delay=40)
+                                    await _human_delay(700, 1100)
+                                except Exception:
+                                    pass
+                            elif uxi_type == "selectinput":
+                                try:
+                                    await element.fill(val_str)
+                                    await page.keyboard.press("Enter")
+                                    await _human_delay(700, 1100)
+                                except Exception:
+                                    pass
+                            if uxi_type == "selectinput":
+                                # Only inspect options inside the floating popup menu (never [data-automation-id="selectedItem"] pills!)
+                                opt_loc = page.locator('[data-automation-id="activeListContainer"] [data-automation-id="promptOption"]:visible, [role="listbox"] [data-automation-id="promptOption"]:visible, [data-automation-id="menuItem"]:visible')
+                            elif "rcmpaginatedselectinput" in cls_attr:
+                                opt_loc = page.locator('li.sf-list-item:visible, li.globalMenuItem:visible, .fd-list__item:visible, [role="option"]:visible')
+                            else:
+                                # Standard Workday/ATS listbox button (button[aria-haspopup="listbox"]): ONLY inspect options inside a VISIBLE [role="listbox"] that is NOT selectedItemList!
+                                clicked_lb_opt = await pick_from_visible_listbox(page, [clean_t])
+                                await _human_delay(300, 500)
+                                if not clicked_lb_opt:
+                                    await page.keyboard.press("Escape")
+                                    log.append(f"  [{el_id}] no listbox option matches '{val_str}' — left unselected ({reason})")
+                                    return False
+                                log.append(f"  [{el_id}] selected custom combobox/listbox: '{clicked_lb_opt}' ({reason})")
+                                return True
+                            clicked_opt = await _pick_from_locator(opt_loc, [clean_t])
+                            await _human_delay(300, 500)
+                            if uxi_type == "selectinput":
+                                try:
+                                    await page.keyboard.press("Escape")
+                                except Exception:
+                                    pass
+                            if not clicked_opt:
+                                try:
+                                    await page.keyboard.press("Escape")
+                                except Exception:
+                                    pass
+                                log.append(f"  [{el_id}] no option matches '{val_str}' — left unselected ({reason})")
+                                return False
+                            log.append(f"  [{el_id}] selected custom combobox/listbox: '{clicked_opt}' ({reason})")
+                            return True
                         return False
-                log.append(f"  [{el_id}] selected: '{value}' ({reason})")
-                return True
 
             elif action == "CHECK":
                 checked = await element.is_checked()
@@ -267,6 +585,25 @@ class FormFiller(BaseAgent):
                     cv_path = os.path.abspath(cv_path)
                 if not os.path.exists(cv_path):
                     log.append(f"  [{el_id}] UPLOAD skipped — file not found: {cv_path}")
+                    return False
+                tag = await element.evaluate("e => e.tagName.toLowerCase()")
+                el_type = (await element.get_attribute("type") or "").lower()
+                if tag != "input" or el_type != "file":
+                    # Clicked a trigger span/button (e.g. SuccessFactors _attachIcon): click it to reveal input[type="file"]
+                    await element.click(force=True)
+                    await _human_delay(1200, 2200)
+                    file_inp = await page.query_selector('input[type="file"]')
+                    if file_inp:
+                        await file_inp.set_input_files(cv_path)
+                        await _human_delay(1500, 2500)
+                        for up_btn_sel in ['button:has-text("Upload")', 'input[value="Upload" i]', 'button[id*="upload" i]']:
+                            ub = await page.query_selector(up_btn_sel)
+                            if ub and await ub.is_visible():
+                                await ub.click(force=True)
+                                await _human_delay(1200, 2000)
+                                break
+                        log.append(f"  [{el_id}] uploaded CV via attachment trigger: {os.path.basename(cv_path)}")
+                        return True
                     return False
                 await element.set_input_files(cv_path)
                 await _human_delay(1500, 2500)
@@ -294,9 +631,15 @@ class FormFiller(BaseAgent):
         el_id = str(nav.get("element_id", ""))
         btn_text = nav.get("button_text", "?")
 
-        element = await page.query_selector(f'[data-cr-id="{el_id}"]')
+        element = await page.query_selector(f'[data-cr-id="{el_id}"]') if el_id else None
+        if element and btn_text and btn_text != "?":
+            # Verify the element isn't a close/cancel/back button, while allowing German/French/English submit buttons when LLM maps btn_text to 'Submit application' | 'Next' | 'Review'!
+            el_txt = ((await element.inner_text() or "") + " " + (await element.get_attribute("aria-label") or "") + " " + (await element.get_attribute("value") or "")).strip().lower()
+            if any(bad in el_txt for bad in ("cancel", "abbrechen", "close", "schliessen", "back", "zurück", "delete", "löschen")):
+                element = None
+
         if not element:
-            # Fallback: find by text
+            # Find by explicit Workday/ATS navigation selector or button text
             element = await self._find_nav_button_by_text(page, btn_text)
 
         if not element:
@@ -312,26 +655,53 @@ class FormFiller(BaseAgent):
 
         log.append(f"Clicking navigation: '{btn_text}' [{el_id}]")
         try:
-            await element.click(force=True, timeout=5000)
+            await element.click(force=True, timeout=6000)
         except Exception:
-            await page.evaluate("el => el.click()", element)
+            try:
+                await page.evaluate("el => el.click()", element)
+            except Exception:
+                # Execution context destroyed means the click already triggered a full-page navigation!
+                pass
 
-        await _human_delay(1200, 2200)
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=10000)
+        except Exception:
+            pass
+        await _human_delay(1500, 2500)
         return True
 
     async def _find_nav_button_by_text(self, page, btn_text: str):
         """Last-resort: find a navigation button by text matching (language-agnostic set)."""
         patterns = {
             "Submit application": [
+                '[data-automation-id="bottom-navigation-next-button"]:has-text("Submit")',
                 'button:has-text("Submit application")',
                 'button[aria-label*="Submit application"]',
                 'button:has-text("Submit")',
+                'span[id$="_submitBtn"]',
+                'span.rcmSaveButton:has-text("Apply")',
+                'button:has-text("Apply")',
+                'button:has-text("Bewerbung absenden")',
+                'button:has-text("Bewerbung abschicken")',
+                'button:has-text("Bewerbung senden")',
+                'button:has-text("Jetzt bewerben")',
+                'button:has-text("Bewerben")',
+                'button:has-text("Absenden")',
+                'button:has-text("Senden")',
+                'input[type="submit"][value*="Bewerb" i]',
+                'input[type="submit"][value*="Send" i]',
+                'input[type="submit"][value*="Submit" i]',
+                'button[type="submit"]',
+                'input[type="submit"]',
             ],
             "Review": [
+                '[data-automation-id="bottom-navigation-next-button"]:has-text("Review")',
                 'button:has-text("Review")',
                 'button[aria-label*="Review"]',
             ],
             "Next": [
+                '[data-automation-id="bottom-navigation-next-button"]',
+                'button:has-text("Save and Continue")',
                 'button:has-text("Next")',
                 'button:has-text("Continue")',
                 'button:has-text("Weiter")',        # German

@@ -16,7 +16,7 @@
     <script src="https://cdn.jsdelivr.net/npm/sweetalert2@11"></script>
 
     <!-- Custom CSS -->
-    <link rel="stylesheet" href="style.css">
+    <link rel="stylesheet" href="style.css?v=1">
 
     <style>
         :root {
@@ -31,6 +31,63 @@
             font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
             min-height: 100vh;
+        }
+
+        /* ── System issue banner ─────────────────────────────────────────────
+           Severity is carried by colour AND by an icon + label, never colour
+           alone. Critical uses a left rule rather than a saturated fill so a
+           persistent warning does not become visual noise the operator learns
+           to ignore. */
+        .sys-issue {
+            display: flex;
+            gap: .85rem;
+            align-items: flex-start;
+            border: 1px solid transparent;
+            border-left-width: 4px;
+            border-radius: .375rem;
+            padding: .75rem 1rem;
+            margin-bottom: .5rem;
+            font-size: .9375rem;
+        }
+        .sys-issue-critical {
+            background: #fdf2f0;
+            border-color: #e6c3ba;
+            border-left-color: #a33520;
+            color: #6d2415;
+        }
+        .sys-issue-warning {
+            background: #fdf8ee;
+            border-color: #e8d9b4;
+            border-left-color: #a9711a;
+            color: #6f4a11;
+        }
+        .sys-issue-info {
+            background: #eff5fb;
+            border-color: #c6d8ea;
+            border-left-color: #2c5f8f;
+            color: #1e405f;
+        }
+        .sys-issue .sys-issue-icon { font-size: 1.05rem; line-height: 1.4; }
+        .sys-issue .sys-issue-body { flex: 1 1 auto; min-width: 0; }
+        .sys-issue .sys-issue-title { font-weight: 600; }
+        .sys-issue .sys-issue-detail {
+            font-size: .8438rem;
+            opacity: .9;
+            margin-top: .15rem;
+        }
+        .sys-issue .sys-issue-meta {
+            font-size: .75rem;
+            opacity: .75;
+            margin-top: .25rem;
+            font-variant-numeric: tabular-nums;
+        }
+        .sys-issue .btn-close { font-size: .7rem; opacity: .5; }
+        .sys-issue .btn-close:hover { opacity: .9; }
+
+        @media (prefers-color-scheme: dark) {
+            .sys-issue-critical { background:#2b1815; border-color:#5e2c20; color:#f0c4b8; }
+            .sys-issue-warning  { background:#2a2213; border-color:#5c4a1e; color:#e8d3a0; }
+            .sys-issue-info     { background:#161f28; border-color:#2c435c; color:#bcd4e8; }
         }
 
         .navbar {
@@ -254,6 +311,88 @@
             from { opacity: 0; transform: translateY(10px); }
             to { opacity: 1; transform: translateY(0); }
         }
+
+        /* ── Job Finder Header & Action Buttons (High Contrast) ────────────── */
+        .job-header-title {
+            color: #ffffff !important;
+            font-weight: 700;
+            font-size: 1.75rem;
+            margin-bottom: 0;
+            text-shadow: 0 2px 4px rgba(0, 0, 0, 0.25);
+        }
+
+        .job-header-actions {
+            display: flex;
+            gap: 0.6rem;
+            flex-wrap: wrap;
+            align-items: center;
+        }
+
+        .btn-job-action {
+            background-color: #ffffff !important;
+            color: #0f172a !important;
+            border: 1px solid rgba(255, 255, 255, 0.85) !important;
+            border-radius: 8px !important;
+            font-weight: 600 !important;
+            font-size: 0.875rem !important;
+            padding: 0.5rem 0.95rem !important;
+            box-shadow: 0 4px 6px -1px rgba(0, 0, 0, 0.15), 0 2px 4px -2px rgba(0, 0, 0, 0.1) !important;
+            transition: all 0.2s cubic-bezier(0.4, 0, 0.2, 1) !important;
+            display: inline-flex !important;
+            align-items: center !important;
+            white-space: nowrap !important;
+            text-decoration: none !important;
+        }
+
+        .btn-job-action:hover {
+            background-color: #f8fafc !important;
+            color: #0f172a !important;
+            transform: translateY(-2px);
+            box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.22), 0 4px 6px -4px rgba(0, 0, 0, 0.12) !important;
+        }
+
+        .btn-job-action:active {
+            transform: translateY(0);
+            box-shadow: 0 2px 4px rgba(0, 0, 0, 0.1) !important;
+        }
+
+        .btn-job-action:disabled {
+            opacity: 0.65 !important;
+            background-color: #f1f5f9 !important;
+            color: #94a3b8 !important;
+            border-color: #e2e8f0 !important;
+            box-shadow: none !important;
+            transform: none !important;
+            cursor: not-allowed !important;
+        }
+
+        .btn-job-action.btn-job-target i {
+            color: #059669 !important; /* Emerald green */
+        }
+        .btn-job-action.btn-job-target:hover {
+            border-color: #059669 !important;
+        }
+
+        .btn-job-action.btn-job-enrich i {
+            color: #2563eb !important; /* Primary blue */
+        }
+        .btn-job-action.btn-job-enrich:hover {
+            border-color: #2563eb !important;
+        }
+
+        .btn-job-action.btn-job-liveness i {
+            color: #dc2626 !important; /* Rose red */
+        }
+        .btn-job-action.btn-job-liveness:hover {
+            border-color: #dc2626 !important;
+        }
+
+        .btn-job-action.btn-job-ai i {
+            color: #7c3aed !important; /* Vivid purple */
+        }
+        .btn-job-action.btn-job-ai:hover {
+            border-color: #7c3aed !important;
+        }
     </style>
 </head>
 
@@ -321,7 +460,7 @@
             <ul class="nav nav-pills nav-fill" id="mainFeatureTabs" role="tablist">
                 <li class="nav-item">
                     <button class="nav-link active" id="tab-dashboard-btn" data-bs-toggle="tab" data-bs-target="#tab-dashboard" type="button">
-                        <i class="fas fa-th-large me-2"></i>Dashboard
+                        <i class="fas fa-user-tie me-2"></i>Profile
                     </button>
                 </li>
                 <li class="nav-item">
@@ -354,8 +493,21 @@
                         <i class="fas fa-broadcast-tower me-2"></i>Social Visibility
                     </button>
                 </li>
+                <li class="nav-item">
+                    <button class="nav-link" id="tab-admin-btn" data-bs-toggle="tab" data-bs-target="#tab-admin" type="button" onclick="loadAdminConsole()">
+                        <i class="fas fa-cogs me-2"></i>Admin &amp; Setup
+                    </button>
+                </li>
             </ul>
         </div>
+
+        <!--
+          System issue banner. The app's only channel for "something is wrong":
+          a failed capture run, an exhausted LLM budget, an expired LinkedIn
+          session. Populated by refreshSystemIssues() in app.js; stays empty and
+          takes no vertical space when the app is healthy.
+        -->
+        <div id="systemIssueBanner" class="mb-3"></div>
 
         <!-- Tab Content -->
         <div class="tab-content" id="mainFeatureTabContent">
@@ -363,6 +515,32 @@
             <div class="tab-pane fade show active" id="tab-dashboard" role="tabpanel">
                 <!-- Dashboard Content -->
                 <section id="dashboard" class="mb-5">
+                    <!-- Profile Hub Sub-Navigation -->
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4 bg-white p-3 rounded-4 shadow-sm">
+                        <div class="nav nav-pills gap-2" id="profileHubSubTabs" role="tablist">
+                            <button class="nav-link active fw-semibold px-3 py-2" id="profile-subtab-overview-btn" type="button" onclick="switchProfileSubTab('overview')">
+                                <i class="fas fa-id-card me-2"></i>Overview &amp; Master CV
+                            </button>
+                            <button class="nav-link fw-semibold px-3 py-2" id="profile-subtab-radar-btn" type="button" onclick="switchProfileSubTab('radar')">
+                                <i class="fas fa-satellite-dish me-2"></i>Market Intelligence &amp; Profile Aligner
+                                <span class="badge bg-warning text-dark ms-1">NEW</span>
+                            </button>
+                            <button class="nav-link fw-semibold px-3 py-2" id="profile-subtab-settings-btn" type="button" onclick="switchProfileSubTab('settings')">
+                                <i class="fas fa-sliders-h me-2"></i>Preferences, Auto-Apply &amp; Logins
+                            </button>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <button class="btn btn-outline-primary btn-sm rounded-pill px-3" onclick="showFullProfile()">
+                                <i class="fas fa-user-edit me-1"></i>Full Profile Editor
+                            </button>
+                            <button class="btn btn-outline-secondary btn-sm rounded-pill px-3" onclick="showProfileMapping()" title="See what the app extracted, and how much of it matching actually uses">
+                                <i class="fas fa-project-diagram me-1"></i>How It's Mapped
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- SUB-PANE 1: Overview & Master CV -->
+                    <div id="profileSubPaneOverview">
                     <!-- Top Action Row -->
                     <div class="card mb-4 bg-primary text-white p-4 shadow-sm border-0">
                         <div class="d-flex justify-content-between align-items-center">
@@ -432,7 +610,15 @@
                             <div class="card h-100 shadow-sm border-0">
                                 <div class="card-header bg-white border-0 py-3 d-flex justify-content-between align-items-center">
                                     <h5 class="mb-0 fw-bold"><i class="fas fa-file-alt me-2 text-primary"></i>Master Career Profile (CV)</h5>
-                                    <div>
+                                    <div class="d-flex align-items-center gap-1">
+                                        <button class="btn btn-sm btn-outline-success rounded-pill px-3" onclick="downloadMasterCV('print')"
+                                                title="Download or print your updated Master CV as PDF">
+                                            <i class="fas fa-file-pdf me-1"></i>Download / Print CV
+                                        </button>
+                                        <button class="btn btn-sm btn-outline-secondary rounded-pill px-3" onclick="showProfileMapping()"
+                                                title="See what the app extracted, and how much of it matching actually uses">
+                                            <i class="fas fa-project-diagram me-1"></i>How it's mapped
+                                        </button>
                                         <button class="btn btn-sm btn-outline-primary rounded-pill px-3" onclick="showFullProfile()">
                                             <i class="fas fa-edit me-1"></i>Edit All
                                         </button>
@@ -448,7 +634,7 @@
                         </div>
 
                         <!-- Right: Job Preferences -->
-                        <div class="col-md-5">
+                        <div class="col-md-5" id="profileSubPaneSettingsCol">
                             <div class="card h-100 shadow-sm border-0">
                                 <div class="card-header bg-white py-3 border-0">
                                     <h5 class="mb-0 fw-bold"><i class="fas fa-bullseye me-2 text-primary"></i>Job Preferences</h5>
@@ -568,30 +754,248 @@
                                                 <input type="text" class="form-control form-control-sm bg-light border-0" id="aaLinkedinUser" placeholder="Email / Username">
                                             </div>
                                             <div class="col-6">
-                                                <input type="password" class="form-control form-control-sm bg-light border-0" id="aaLinkedinPass" placeholder="Password" autocomplete="new-password">
+                                                <div class="input-group input-group-sm">
+                                                    <input type="password" class="form-control bg-light border-0" id="aaLinkedinPass" placeholder="Password" autocomplete="new-password">
+                                                    <button class="btn btn-light border-0 text-muted" type="button" onclick="toggleInputPassword('aaLinkedinPass', this)" title="Show/Hide Password">
+                                                        <i class="fas fa-eye small"></i>
+                                                    </button>
+                                                </div>
                                             </div>
                                         </div>
 
                                         <!-- Email -->
-                                        <p class="small text-muted text-uppercase fw-bold mb-2">Application Email Account</p>
-                                        <div class="row g-2 mb-3">
+                                        <div class="d-flex justify-content-between align-items-center mb-2">
+                                            <p class="small text-muted text-uppercase fw-bold mb-0">Application Email Account (IMAP Verification)</p>
+                                            <button type="button" class="btn btn-xs btn-outline-info py-0 px-2 extra-small" id="aaTestEmailBtn" onclick="testAutoApplyEmail()" title="Test IMAP Email Login">
+                                                <i class="fas fa-plug me-1"></i>Test Email Login
+                                            </button>
+                                        </div>
+                                        <div class="row g-2 mb-2">
                                             <div class="col-6">
                                                 <input type="email" class="form-control form-control-sm bg-light border-0" id="aaEmailUser" placeholder="Email address">
                                             </div>
                                             <div class="col-6">
-                                                <input type="password" class="form-control form-control-sm bg-light border-0" id="aaEmailPass" placeholder="Password" autocomplete="new-password">
+                                                <div class="input-group input-group-sm">
+                                                    <input type="password" class="form-control bg-light border-0" id="aaEmailPass" placeholder="Password" autocomplete="new-password">
+                                                    <button class="btn btn-light border-0 text-muted" type="button" onclick="toggleInputPassword('aaEmailPass', this)" title="Show/Hide Password">
+                                                        <i class="fas fa-eye small"></i>
+                                                    </button>
+                                                </div>
                                             </div>
                                         </div>
+                                        <div id="aaEmailTestResult" class="alert py-2 small mb-3" style="display:none;"></div>
 
-                                        <button type="button" class="btn btn-sm btn-primary w-100 mb-4" onclick="saveAutoApplySettings()">
-                                            <i class="fas fa-lock me-2"></i>Save Credentials Securely
-                                        </button>
+                                        <div class="d-flex gap-2 mb-4">
+                                            <button type="button" class="btn btn-sm btn-primary flex-grow-1" onclick="saveAutoApplySettings()">
+                                                <i class="fas fa-lock me-2"></i>Save Credentials &amp; Defaults
+                                            </button>
+                                            <button type="button" class="btn btn-sm btn-outline-danger" onclick="clearAutoApplyCredentials('all')" title="Reset / Clear Saved Passwords">
+                                                <i class="fas fa-undo me-1"></i>Reset Passwords
+                                            </button>
+                                        </div>
+
+                                        <!-- Standard Portal Questionnaire Defaults -->
+                                        <div class="border rounded p-2 mb-4 bg-light bg-opacity-50">
+                                            <div class="d-flex justify-content-between align-items-center mb-2">
+                                                <p class="small text-muted text-uppercase fw-bold mb-0">
+                                                    <i class="fas fa-sliders-h me-1 text-primary"></i>Standard Portal Questionnaire Defaults
+                                                </p>
+                                                <span class="badge bg-primary bg-opacity-10 text-primary extra-small">Auto-Used Across All ATS</span>
+                                            </div>
+                                            <div class="row g-2 mb-2">
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">Salutation</label>
+                                                    <select class="form-select form-select-sm bg-white" id="aaDefSalutation">
+                                                        <option value="">— choose (not answered until set) —</option>
+                                                        <option value="Mr">Mr / Herr</option>
+                                                        <option value="Ms">Ms / Frau</option>
+                                                        <option value="Dr">Dr</option>
+                                                    </select>
+                                                </div>
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">Gender</label>
+                                                    <select class="form-select form-select-sm bg-white" id="aaDefGender">
+                                                        <option value="">— choose (not answered until set) —</option>
+                                                        <option value="Male">Male</option>
+                                                        <option value="Female">Female</option>
+                                                        <option value="Prefer not to say">Prefer not to say</option>
+                                                    </select>
+                                                </div>
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">How Did You Hear?</label>
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSource" value="LinkedIn">
+                                                </div>
+                                            </div>
+                                            <div class="row g-2 mb-2">
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">Notice (Dropdown)</label>
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefNoticeDropdown" value="2 Months">
+                                                </div>
+                                                <div class="col-8">
+                                                    <label class="extra-small text-muted fw-semibold">Notice Period (Text Note)</label>
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefNoticeText" value="2 months (can be mutually decided)">
+                                                </div>
+                                            </div>
+                                            <div class="row g-2 mb-2">
+                                                <div class="col-7">
+                                                    <label class="extra-small text-muted fw-semibold">Salary Statement (Blank unless required)</label>
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSalaryStmt" value="Aligned to market as per the role">
+                                                </div>
+                                                <div class="col-5">
+                                                    <label class="extra-small text-muted fw-semibold">Salary Range (CHF)</label>
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSalaryRange" value="200,000 - 250,000">
+                                                </div>
+                                            </div>
+                                            <div class="row g-2">
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">CH Work Auth</label>
+                                                    <select class="form-select form-select-sm bg-white" id="aaDefWorkAuth">
+                                                        <option value="Yes" selected>Yes (Permit C)</option>
+                                                        <option value="No">No</option>
+                                                    </select>
+                                                </div>
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">Need Sponsorship?</label>
+                                                    <select class="form-select form-select-sm bg-white" id="aaDefSponsorship">
+                                                        <option value="No" selected>No</option>
+                                                        <option value="Yes">Yes</option>
+                                                    </select>
+                                                </div>
+                                                <div class="col-4">
+                                                    <label class="extra-small text-muted fw-semibold">Prior Employee?</label>
+                                                    <select class="form-select form-select-sm bg-white" id="aaDefPriorEmp">
+                                                        <option value="No" selected>No</option>
+                                                        <option value="Yes">Yes</option>
+                                                    </select>
+                                                </div>
+                                            </div>
+                                        </div>
 
                                         <!-- Portal Accounts Created -->
                                         <p class="small text-muted text-uppercase fw-bold mb-2">
                                             <i class="fas fa-key me-1"></i>Portal Accounts Created
                                         </p>
                                         <div id="autoApplyAccountsContainer">
+                                            <p class="text-muted small text-center py-2">No accounts created yet.</p>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+                    </div><!-- /profileSubPaneOverview -->
+
+                    <!-- SUB-PANE 2: Market Intelligence & Profile Aligner -->
+                    <div id="profileSubPaneRadar" style="display: none;">
+                        <div class="card border-0 shadow-sm mb-4">
+                            <div class="card-header bg-white border-0 py-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                                <div>
+                                    <h5 class="mb-1 fw-bold"><i class="fas fa-satellite-dish me-2 text-primary"></i>Market Intelligence &amp; Profile Aligner</h5>
+                                    <p class="text-muted small mb-0">Extract what companies are actually asking for across any role family &amp; strategic theme, then evolve your Master Profile in one click.</p>
+                                </div>
+                                <div class="d-flex gap-2">
+                                    <button class="btn btn-sm btn-outline-info" type="button" data-bs-toggle="collapse" data-bs-target="#miHowItWorksGuide" aria-expanded="false">
+                                        <i class="fas fa-info-circle me-1"></i>How This Works &amp; What Percentages Mean
+                                    </button>
+                                    <button class="btn btn-sm btn-outline-secondary" onclick="loadSavedMarketIntelReports()">
+                                        <i class="fas fa-history me-1"></i>Recent Scans
+                                    </button>
+                                </div>
+                            </div>
+                            <div class="collapse border-top border-bottom bg-info bg-opacity-10" id="miHowItWorksGuide">
+                                <div class="p-3 small">
+                                    <h6 class="fw-bold text-dark mb-2"><i class="fas fa-compass text-info me-2"></i>How to Use Market Intelligence &amp; Profile Aligner</h6>
+                                    <div class="row g-3">
+                                        <div class="col-md-4">
+                                            <div class="p-2 bg-white rounded border h-100">
+                                                <strong class="text-primary d-block mb-1">1. What do the percentages in brackets mean? e.g. (19%)</strong>
+                                                The percentage shows <strong>Market Prevalence</strong> — how often that skill, competency, or keyword appears across the job postings matched in your scan. For example, <code>Generative AI / LLMs (19%)</code> means <strong>19% of the jobs in this cohort explicitly ask for it</strong>. Including the exact phrasing for skills you genuinely have helps both ATS filters and our AI Matcher score your CV higher.
+                                            </div>
+                                        </div>
+                                        <div class="col-md-4">
+                                            <div class="p-2 bg-white rounded border h-100">
+                                                <strong class="text-success d-block mb-1">2. Sections 1–4 (Pre-ticked = Safe to Apply)</strong>
+                                                Items in <strong>Sections 1, 2, 3, and 4</strong> are <em>already grounded in your existing CV/work history</em> — our AI simply reframed your experience using the exact market terminology employers in this cohort use. Review the text, uncheck any item you don't want, or edit any box freely.
+                                            </div>
+                                        </div>
+                                        <div class="col-md-4">
+                                            <div class="p-2 bg-white rounded border h-100">
+                                                <strong class="text-warning text-dark d-block mb-1">3. Section 5 (Yellow Boxes = Confirm &amp; Fill Placeholders First!)</strong>
+                                                Items in <strong>Section 5</strong> are high-demand skills requested by employers that were <em>not found in your CV</em>. <strong>Do not just tick them as-is:</strong> if you have that experience, replace the <code>[bracketed placeholders]</code> with your real facts first, then keep the box ticked. If you do not have that experience, leave it unticked. Finally, click the green <strong>Apply Selected Upgrades &amp; Re-Score All Jobs</strong> button at the bottom!
+                                            </div>
+                                        </div>
+                                    </div>
+                                </div>
+                            </div>
+                            <div class="card-body bg-light rounded-bottom">
+                                <div class="row g-3">
+                                    <div class="col-md-5">
+                                        <label class="form-label small fw-bold text-uppercase text-muted">1. Target Role Family (Seniority / Scope)</label>
+                                        <select class="form-select" id="miRoleFamily">
+                                            <option value="management_exec" selected>All Management &amp; Executive Roles (Manager, Head, Director, VP, C-Level)</option>
+                                            <option value="executive_only">Executive &amp; Director Only (CIO, CTO, CDO, VP, Head of, Director)</option>
+                                            <option value="it_leadership">CIO / Head of IT / Technology Leadership</option>
+                                            <option value="ai_data_leadership">AI, Data &amp; Digital Leadership Roles</option>
+                                            <option value="all_roles">All Roles (Any Seniority)</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-7">
+                                        <label class="form-label small fw-bold text-uppercase text-muted">2. Strategic Theme / Competency Mentioned Anywhere in Job</label>
+                                        <select class="form-select" id="miThemeKey">
+                                            <option value="ai_in_business" selected>Artificial Intelligence, GenAI &amp; Automation (Mentioned Anywhere in Role)</option>
+                                            <option value="cio_it_strategy">CIO / IT Strategy, Governance &amp; Operating Model</option>
+                                            <option value="digital_cloud_erp">Digital Transformation, Cloud &amp; ERP Modernization</option>
+                                            <option value="cyber_risk_compliance">Cybersecurity, Data Protection, DORA &amp; AI/IT Risk</option>
+                                            <option value="any_theme">All Topics (No Theme Filter — Rely on Role Family / Custom Keywords)</option>
+                                        </select>
+                                    </div>
+                                    <div class="col-md-5">
+                                        <label class="form-label small fw-bold text-uppercase text-muted">Optional Title Filter (comma-separated)</label>
+                                        <input type="text" class="form-control form-control-sm" id="miTitleKeywords" placeholder="e.g. CIO, Head of, Director, VP (leave blank for all in family)">
+                                    </div>
+                                    <div class="col-md-4">
+                                        <label class="form-label small fw-bold text-uppercase text-muted">Optional Extra Body Keywords</label>
+                                        <input type="text" class="form-control form-control-sm" id="miBodyKeywords" placeholder="e.g. Copilot, S/4HANA, FinOps, Pharma">
+                                    </div>
+                                    <div class="col-md-3 d-flex align-items-end">
+                                        <button class="btn btn-primary w-100 fw-bold" id="miAnalyzeBtn" onclick="runMarketIntelligenceScan(true)">
+                                            <i class="fas fa-bolt me-2"></i>Extract Market Intelligence
+                                        </button>
+                                    </div>
+                                </div>
+                                <div class="mt-3 pt-2 border-top d-flex align-items-center flex-wrap gap-2">
+                                    <span class="extra-small fw-bold text-uppercase text-muted me-1">Quick Radar Presets:</span>
+                                    <button type="button" class="btn btn-xs btn-outline-primary rounded-pill py-1 px-3 small" onclick="applyMarketPreset('management_exec', 'ai_in_business', '', '')">
+                                        <i class="fas fa-robot me-1"></i>All Mgmt Roles Mentioning AI
+                                    </button>
+                                    <button type="button" class="btn btn-xs btn-outline-primary rounded-pill py-1 px-3 small" onclick="applyMarketPreset('it_leadership', 'any_theme', '', '')">
+                                        <i class="fas fa-sitemap me-1"></i>CIO &amp; Head of IT Roles
+                                    </button>
+                                    <button type="button" class="btn btn-xs btn-outline-primary rounded-pill py-1 px-3 small" onclick="applyMarketPreset('executive_only', 'digital_cloud_erp', '', '')">
+                                        <i class="fas fa-cloud me-1"></i>Exec Digital, Cloud &amp; ERP
+                                    </button>
+                                    <button type="button" class="btn btn-xs btn-outline-primary rounded-pill py-1 px-3 small" onclick="applyMarketPreset('management_exec', 'cyber_risk_compliance', '', '')">
+                                        <i class="fas fa-shield-alt me-1"></i>Governance, Cyber &amp; Risk Leadership
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                        <div id="miResultsContainer">
+                            <div class="card border-0 shadow-sm">
+                                <div class="card-body text-center py-5">
+                                    <i class="fas fa-satellite-dish fa-3x text-primary opacity-50 mb-3"></i>
+                                    <h5 class="fw-bold">Ready to Scan Your Local Job Catalogue</h5>
+                                    <p class="text-muted max-w-700 mx-auto mb-3">
+                                        Select a Role Family and Strategic Theme above (for example, <strong>All Management &amp; Executive Roles</strong> where <strong>AI / GenAI</strong> is mentioned) and click <strong>Extract Market Intelligence</strong>.
+                                    </p>
+                                    <button class="btn btn-primary px-4" onclick="runMarketIntelligenceScan(true)">
+                                        <i class="fas fa-bolt me-2"></i>Run Scan: All Mgmt Roles Mentioning AI
+                                    </button>
+                                </div>
+                            </div>
+                        </div>
+                    </div><!-- /profileSubPaneRadar -->
+                    <div class="d-none"><div><div><div><div><div id="legacyAutoApplyAnchor">
                                             <p class="text-muted small text-center py-2">No accounts created yet.</p>
                                         </div>
                                     </div>
@@ -633,17 +1037,28 @@
             <!-- Job Finder Tab -->
             <div class="tab-pane fade" id="tab-jobs" role="tabpanel">
                 <section id="jobs" class="mb-5">
-                    <div class="d-flex justify-content-between align-items-center mb-4">
-                        <h2>Job Finder</h2>
-                        <div class="d-flex gap-2">
-                            <button id="refreshJobsBtn" class="btn btn-primary" onclick="refreshJobs()" title="Phase 1: download all jobs · Phase 2: align to your profile">
+                    <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-3">
+                        <h2 class="job-header-title">Job Finder</h2>
+                        <div class="job-header-actions">
+                            <button id="refreshJobsBtn" class="btn btn-primary fw-semibold shadow-sm" onclick="refreshJobs()" title="Phase 1: download all jobs · Phase 2: align to your profile">
                                 <i class="fas fa-sync me-2"></i>Refresh Jobs
                             </button>
-                            <button id="targetScoringBtn" class="btn btn-outline-success" onclick="runTargetScoring()" title="Re-score existing jobs against your profile">
+                            <button id="targetScoringBtn" class="btn btn-light btn-job-action btn-job-target" onclick="runTargetScoring()" title="Re-score existing jobs against your profile">
                                 <i class="fas fa-bullseye me-2"></i>Target Scoring
                             </button>
-                            <button id="deepCheckBtn" class="btn btn-outline-info" onclick="runDeepAlignment()" title="AI deep-check on your top-scoring job matches">
+                            <button id="enrichJobsBtn" class="btn btn-light btn-job-action btn-job-enrich" onclick="enrichJobDescriptions()"
+                                    title="Read the full posting for your top jobs — captures the real employer, posting date and requirements, then re-scores">
+                                <i class="fas fa-file-lines me-2"></i>Read Full Descriptions
+                            </button>
+                            <button id="livenessBtn" class="btn btn-light btn-job-action btn-job-liveness" onclick="validateJobLiveness()"
+                                    title="Re-check which listed jobs are still accepting applications">
+                                <i class="fas fa-heart-pulse me-2"></i>Check Still Open
+                            </button>
+                            <button id="deepCheckBtn" class="btn btn-light btn-job-action btn-job-ai" onclick="runDeepAlignment()" title="AI deep-check on your top-scoring job matches">
                                 <i class="fas fa-robot me-2"></i>Analyze Alignment (AI Deep Check)
+                            </button>
+                            <button id="batchPrepJobsBtn" class="btn btn-success fw-semibold shadow-sm" onclick="batchPrepareTopMatches()" title="Automatically tailor CV & Cover Letter for your top-scoring eligible matches">
+                                <i class="fas fa-wand-magic-sparkles me-2"></i>Batch Prepare Top Matches
                             </button>
                         </div>
                     </div>
@@ -662,7 +1077,7 @@
                                         <button class="btn btn-primary" onclick="loadJobFinder(false, 1)">Search</button>
                                     </div>
                                 </div>
-                                <div class="col-md-5">
+                                <div class="col-md-5" id="profileSubPaneSettingsCol">
                                     <div class="input-group">
                                         <span class="input-group-text bg-white border-end-0">
                                             <i class="fas fa-map-marker-alt text-primary"></i>
@@ -710,8 +1125,9 @@
                                     </div>
                                 </div>
                                 <div class="col-md-3">
-                                    <label class="form-label extra-small fw-bold text-uppercase text-muted mb-1">Exp Level</label>
-                                    <select class="form-select form-select-sm" id="filterExpLevel" onchange="loadJobFinder()">
+                                    <label class="form-label extra-small fw-bold text-uppercase text-muted mb-1">Exp Level (guide)</label>
+                                    <select class="form-select form-select-sm" id="filterExpLevel" onchange="loadJobFinder()"
+                                            title="A guide, not a hard cut — includes one level below and everything above. Use the Alignment % to judge fit.">
                                         <option value="">All</option>
                                         <option value="Associate">Assoc</option>
                                         <option value="Mid-Senior Level">Mid-Snr</option>
@@ -743,7 +1159,7 @@
                         <li class="nav-item" role="presentation">
                             <button class="nav-link" id="market-tab" data-bs-toggle="pill" 
                                     onclick="switchJobFilter('all')">
-                                <i class="fas fa-globe me-2"></i>Market Discovery (330+)
+                                <i class="fas fa-globe me-2"></i>Market Discovery <span id="marketDiscoveryCount"></span>
                             </button>
                         </li>
                     </ul>
@@ -761,15 +1177,34 @@
             <!-- Applying Engine Tab -->
             <div class="tab-pane fade" id="tab-applications" role="tabpanel">
                 <section id="applications" class="mb-5">
-                    <div class="d-flex justify-content-between align-items-center mb-4">
+                    <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
                         <div>
                             <h2>Applying Engine</h2>
-                            <p class="text-muted small mb-0"><i class="fas fa-info-circle me-1"></i>Track and automate your job applications here.</p>
+                            <p class="text-muted small mb-0"><i class="fas fa-info-circle me-1"></i>Track and automate your job applications here. Applications marked <strong>NEEDS REVIEW</strong> require human approval before Auto-Apply.</p>
                         </div>
-                        <button class="btn btn-outline-primary" onclick="loadApplications()">
-                            <i class="fas fa-sync-alt me-2"></i>Refresh Tracker
-                        </button>
+                        <div class="d-flex gap-2 flex-wrap align-items-center">
+                            <div class="input-group input-group-sm" style="width: auto;">
+                                <span class="input-group-text bg-light fw-semibold">Batch Size</span>
+                                <select id="batchActionLimitSelect" class="form-select form-select-sm" style="width: 115px;">
+                                    <option value="10">10 Jobs</option>
+                                    <option value="25" selected>25 Jobs</option>
+                                    <option value="50">50 Jobs</option>
+                                    <option value="100">100 Jobs</option>
+                                    <option value="200">All Eligible (200)</option>
+                                </select>
+                            </div>
+                            <button id="batchPrepareAppBtn" class="btn btn-outline-success" onclick="batchPrepareTopMatches()">
+                                <i class="fas fa-wand-magic-sparkles me-2"></i>Batch Prepare Top Matches
+                            </button>
+                            <button id="batchApplyAppBtn" class="btn btn-primary" onclick="batchAutoApplyPrepared()">
+                                <i class="fas fa-robot me-2"></i>Batch Auto-Apply Prepared
+                            </button>
+                            <button class="btn btn-outline-primary" onclick="loadApplications()">
+                                <i class="fas fa-sync-alt me-2"></i>Refresh Tracker
+                            </button>
+                        </div>
                     </div>
+                    <div id="batchTaskProgressContainer" class="mb-3" style="display:none;"></div>
 
                     <!-- Manual Add Card -->
                     <div class="card mb-4 border-primary border-opacity-25 shadow-sm">
@@ -793,7 +1228,6 @@
                                     <thead class="bg-light">
                                         <tr>
                                             <th class="ps-4">Job Info</th>
-                                            <th>Materials</th>
                                             <th>Automation</th>
                                             <th>Status</th>
                                             <th class="text-end pe-4">Actions</th>
@@ -818,12 +1252,28 @@
             <!-- LinkedIn Tab -->
             <div class="tab-pane fade" id="tab-linkedin" role="tabpanel">
               <section class="mb-5">
-                <div class="d-flex justify-content-between align-items-center mb-4">
+                <div class="d-flex justify-content-between align-items-center mb-3 flex-wrap gap-2">
                   <div>
                     <h2 class="mb-1"><i class="fab fa-linkedin text-primary me-2"></i>LinkedIn</h2>
                     <p class="text-muted mb-0">Your personal LinkedIn job feed &amp; profile management</p>
                   </div>
-                  <div class="d-flex align-items-center gap-3">
+                  <div class="d-flex align-items-center gap-2 flex-wrap">
+                    <!-- How Seniority & Badges Work info toggle -->
+                    <button class="btn btn-sm btn-outline-info rounded-pill px-3" type="button"
+                      data-bs-toggle="collapse" data-bs-target="#liLegendCollapse" aria-expanded="false"
+                      title="What do L1–L4, % Match, and Full JD badges mean?">
+                      <i class="fas fa-info-circle me-1"></i>What do L1–L4 &amp; Badges Mean?
+                    </button>
+                    <!-- Vet Live Jobs button -->
+                    <button class="btn btn-sm btn-outline-success rounded-pill px-3" type="button"
+                      onclick="validateLinkedInLiveness(this)" title="Check all listed LinkedIn jobs against LinkedIn's Guest API and remove any 'No longer accepting applications' postings">
+                      <i class="fas fa-heartbeat me-1"></i>Check Still Open
+                    </button>
+                    <!-- Re-Score button -->
+                    <button class="btn btn-sm btn-outline-primary rounded-pill px-3" type="button"
+                      onclick="realignLinkedInJobs(this)" title="Re-calculate % Match and Seniority against your current Master Profile">
+                      <i class="fas fa-sync-alt me-1"></i>Re-Score Matches
+                    </button>
                     <!-- Profile Audit button -->
                     <button class="btn btn-sm fw-semibold"
                       style="background:linear-gradient(135deg,#0077b5,#005fa3);color:#fff;border:none;border-radius:20px;padding:6px 16px;"
@@ -836,6 +1286,66 @@
                     </div>
                   </div>
                 </div>
+
+                <!-- Collapsible Legend explaining L1–L4 Seniority Tiers, % Match, and Full JD -->
+                <div class="collapse mb-3" id="liLegendCollapse">
+                  <div class="card border-info bg-info bg-opacity-10 shadow-sm">
+                    <div class="card-body p-3 small">
+                      <div class="d-flex justify-content-between align-items-center mb-2">
+                        <h6 class="fw-bold text-dark mb-0"><i class="fas fa-layer-group text-primary me-2"></i>How LinkedIn Jobs Are Scored &amp; Calibrated (3-Tier Standard)</h6>
+                        <button type="button" class="btn-close btn-sm" data-bs-toggle="collapse" data-bs-target="#liLegendCollapse"></button>
+                      </div>
+                      <div class="row g-2">
+                        <div class="col-md-3">
+                          <div class="p-2 bg-white rounded border h-100">
+                            <span class="badge bg-dark text-white mb-1">L4 &bull; Executive / C-Suite</span>
+                            <div class="text-muted extra-small">
+                              <strong>Titles:</strong> CIO, CTO, CDO, VP, SVP, EVP, Partner, Managing Director.<br>
+                              <strong>Signals:</strong> Board-level reporting, enterprise P&amp;L accountability, corporate strategy.
+                            </div>
+                          </div>
+                        </div>
+                        <div class="col-md-3">
+                          <div class="p-2 bg-white rounded border h-100">
+                            <span class="badge bg-dark text-white mb-1">L3 &bull; Director / Head of</span>
+                            <div class="text-muted extra-small">
+                              <strong>Titles:</strong> Head of IT, Director, Global Head, Domain Lead, Practice Lead.<br>
+                              <strong>Signals:</strong> Spearhead, govern, steer multi-team roadmaps, Capex/Opex ownership.
+                            </div>
+                          </div>
+                        </div>
+                        <div class="col-md-3">
+                          <div class="p-2 bg-white rounded border h-100">
+                            <span class="badge bg-dark text-white mb-1">L2 &bull; Manager / Principal</span>
+                            <div class="text-muted extra-small">
+                              <strong>Titles:</strong> Senior Manager, Principal Architect, Enterprise Architect, Program Manager.<br>
+                              <strong>Signals:</strong> Architect, design, lead delivery teams, manage stakeholders.
+                            </div>
+                          </div>
+                        </div>
+                        <div class="col-md-3">
+                          <div class="p-2 bg-white rounded border h-100">
+                            <span class="badge bg-dark text-white mb-1">L1 &bull; Specialist / Analyst</span>
+                            <div class="text-muted extra-small">
+                              <strong>Titles:</strong> Engineer, Developer, Analyst, Administrator, Consultant, Specialist.<br>
+                              <strong>Signals:</strong> Hands-on execution, configure, code, test, operational support.
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                      <div class="mt-2 pt-2 border-top d-flex flex-wrap gap-3 extra-small text-muted">
+                        <div><span class="badge bg-success me-1">75% Match</span> <strong>3-Tier Alignment Score:</strong> Computed across Tier 1 (Target Role Titles), Tier 2 (Competency Pillars), and Tier 3 (Skills &amp; Tools) against your Master Profile.</div>
+                        <div><span class="badge bg-success-subtle text-success border border-success-subtle me-1"><i class="fas fa-file-circle-check me-1"></i>Full JD</span> <strong>Full JD Enriched:</strong> Full posting text fetched &amp; synced into the Master Job Catalogue and Market Intelligence Radar.</div>
+                        <div><span class="badge bg-danger me-1"><i class="fas fa-bolt me-1"></i>Early Bird &lt;24h</span> <strong>Speed Advantage:</strong> Freshly published roles where applying immediately beats the 100+ applicant wave (and <strong>🏛️ RAV Pre-Access</strong> marks Swiss SECO/RAV 5-day early-access roles).</div>
+                      </div>
+                    </div>
+                  </div>
+                </div>
+
+                <!-- Session health banner — populated by renderLinkedInSessionBanner().
+                     Shown when LinkedIn is refusing the saved session, because in that
+                     state results silently degrade to the generic public listing. -->
+                <div id="liSessionBanner"></div>
 
                 <!-- Connect card (shown when disconnected) -->
                 <div id="liConnectCard" class="card border-0 shadow-sm mb-4 d-none">
@@ -852,7 +1362,12 @@
                       </div>
                       <div class="col-md-5">
                         <label class="form-label fw-semibold small">LinkedIn Password</label>
-                        <input type="password" id="liPassword" class="form-control" placeholder="••••••••">
+                        <div class="input-group">
+                          <input type="password" id="liPassword" class="form-control" placeholder="••••••••">
+                          <button class="btn btn-outline-secondary" type="button" onclick="toggleInputPassword('liPassword', this)" title="Show/Hide Password">
+                            <i class="fas fa-eye small"></i>
+                          </button>
+                        </div>
                       </div>
                       <div class="col-md-2 d-flex align-items-end">
                         <button class="btn btn-primary w-100" onclick="linkedInConnect()">
@@ -861,6 +1376,39 @@
                       </div>
                     </div>
                     <div id="liConnectAlert" class="alert d-none mt-3 mb-0"></div>
+
+                    <!-- 2FA / CAPTCHA Cookie Bypass Option -->
+                    <div class="accordion mt-3" id="liCookieAccordion">
+                      <div class="accordion-item border-0 bg-light rounded">
+                        <h2 class="accordion-header" id="headingCookie">
+                          <button class="accordion-button collapsed bg-light shadow-none text-primary fw-bold small" type="button" data-bs-toggle="collapse" data-bs-target="#collapseCookie">
+                            <i class="fas fa-cookie-bite me-2 text-warning"></i>Bypass 2FA / CAPTCHA using Session Cookie (li_at)
+                          </button>
+                        </h2>
+                        <div id="collapseCookie" class="accordion-collapse collapse" data-bs-parent="#liCookieAccordion">
+                          <div class="accordion-body pt-0">
+                            <p class="extra-small text-muted mb-2">
+                              If LinkedIn prompts a 2FA or CAPTCHA check during automatic login, paste your <code>li_at</code> session cookie below for instant connection:
+                            </p>
+                            <ol class="extra-small text-muted ps-3 mb-3">
+                              <li>Log in to <a href="https://www.linkedin.com" target="_blank" rel="noopener">LinkedIn.com</a> in your browser.</li>
+                              <li>Press <code>F12</code> &rarr; Go to <strong>Application / Storage</strong> &rarr; <strong>Cookies</strong> &rarr; <code>linkedin.com</code>.</li>
+                              <li>Copy the value of <code>li_at</code> and paste it below.</li>
+                            </ol>
+                            <div class="row g-2">
+                              <div class="col-md-9">
+                                <input type="password" id="liAtCookie" class="form-control form-control-sm" placeholder="Paste your li_at cookie here (e.g. AQEDAT...)">
+                              </div>
+                              <div class="col-md-3">
+                                <button class="btn btn-sm btn-outline-primary w-100" onclick="linkedInImportCookie()">
+                                  <i class="fas fa-key me-1"></i>Import Cookie
+                                </button>
+                              </div>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
 
@@ -876,8 +1424,14 @@
                         </p>
                       </div>
                       <div class="d-flex gap-2 flex-wrap">
-                        <button class="btn btn-success" onclick="linkedInFetchJobs()" id="liFetchBtn">
-                          <i class="fas fa-sync-alt me-1"></i> Fetch Jobs For You
+                        <button class="btn btn-success" onclick="linkedInFetchJobs('r604800')" id="liFetchBtn" title="Fetch recommended jobs posted in the past 7 days and vet their live status">
+                          <i class="fas fa-sync-alt me-1"></i> Fetch Jobs (7d)
+                        </button>
+                        <button class="btn btn-warning text-dark fw-semibold" onclick="linkedInFetchJobs('r86400')" id="liFastLaneBtn" title="Speed-to-Apply Fast-Lane: Fetch only jobs posted in the last 24 hours to apply before 100+ applicants accumulate">
+                          <i class="fas fa-bolt me-1"></i> Fast-Lane (&lt;24h)
+                        </button>
+                        <button class="btn btn-outline-success" onclick="validateLinkedInLiveness(this)" title="Verify all listed jobs are still open and remove closed postings">
+                          <i class="fas fa-heartbeat me-1"></i> Vet Live
                         </button>
                         <button class="btn btn-outline-primary" data-bs-toggle="collapse" data-bs-target="#liSearchPanel">
                           <i class="fas fa-search me-1"></i> Search
@@ -968,8 +1522,19 @@
 
                   <!-- ── VISIBILITY SCORE ─────────────────────────────── -->
                   <div id="sv-score" class="social-panel d-none">
-                    <div class="d-flex justify-content-between align-items-center mb-4">
-                      <h4 class="mb-0 fw-bold"><i class="fas fa-chart-line me-2 text-primary"></i>Visibility Score</h4>
+                    <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+                      <div>
+                        <h4 class="mb-0 fw-bold"><i class="fas fa-chart-line me-2 text-primary"></i>Executive Visibility &amp; Portal Algorithm Score</h4>
+                        <div class="text-muted small">3-Tier Recruiter Search Readiness + Content Publishing Velocity + 1-Click Weekly PR Autopilot</div>
+                      </div>
+                      <div class="d-flex gap-2">
+                        <button class="btn btn-outline-primary btn-sm" onclick="openLinkedInAudit()" id="svRunBrandAuditBtn">
+                          <i class="fas fa-search-dollar me-1"></i>Run 3-Tier Brand &amp; SEO Audit
+                        </button>
+                        <button class="btn btn-primary btn-sm" onclick="runWeeklyAutopilotCampaign()" id="svAutopilotBtn">
+                          <i class="fas fa-rocket me-1"></i>1-Click Weekly PR Autopilot
+                        </button>
+                      </div>
                     </div>
                     <div id="svScoreContent">
                       <div class="text-center py-5 text-muted">
@@ -980,27 +1545,42 @@
 
                   <!-- ── ARTICLE STUDIO ───────────────────────────────── -->
                   <div id="sv-article" class="social-panel d-none">
-                    <div class="d-flex justify-content-between align-items-center mb-4">
-                      <h4 class="mb-0 fw-bold"><i class="fas fa-pen-nib me-2 text-primary"></i>Article Studio</h4>
-                      <button class="btn btn-outline-primary btn-sm" onclick="suggestTopics()">
-                        <i class="fas fa-magic me-1"></i>AI Suggest Topics
-                      </button>
+                    <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+                      <div>
+                        <h4 class="mb-0 fw-bold"><i class="fas fa-pen-nib me-2 text-primary"></i>Article Studio</h4>
+                        <div class="text-muted small">3-Tier Ontology &amp; Market-Gap Grounded Thought Leadership</div>
+                      </div>
+                      <div class="d-flex gap-2 align-items-center">
+                        <select id="svTopicAltitude" class="form-select form-select-sm" style="width:210px;" title="Seniority Altitude Calibration">
+                          <option value="">Auto-Calibrated Altitude</option>
+                          <option value="L4">L4 — CXO / Board Vision</option>
+                          <option value="L3">L3 — Director / VP Transformation</option>
+                          <option value="L2">L2 — Manager / Lead Architect</option>
+                          <option value="L1">L1 — Hands-On Specialist / Deep-Dive</option>
+                        </select>
+                        <button class="btn btn-outline-primary btn-sm" onclick="suggestTopics()">
+                          <i class="fas fa-magic me-1"></i>AI Suggest Topics
+                        </button>
+                        <button class="btn btn-primary btn-sm" onclick="runWeeklyAutopilotCampaign()">
+                          <i class="fas fa-rocket me-1"></i>1-Click Weekly Campaign
+                        </button>
+                      </div>
                     </div>
 
                     <!-- Step 1: Topic selection -->
                     <div class="card border-0 shadow-sm mb-4" id="svTopicPanel">
                       <div class="card-header bg-white fw-bold border-0 py-3">
-                        <span class="badge bg-primary me-2">1</span>Choose a Topic
+                        <span class="badge bg-primary me-2">1</span>Choose a Strategic Topic (Recruiter SEO &amp; Market Demand Aligned)
                       </div>
                       <div class="card-body">
                         <!-- User custom topic -->
                         <div class="input-group mb-3">
-                          <input type="text" id="svCustomTopic" class="form-control" placeholder="Type your own topic or pick an AI suggestion below…">
+                          <input type="text" id="svCustomTopic" class="form-control" placeholder="Type your own topic or pick an AI-suggested market-gap topic below…">
                           <button class="btn btn-outline-secondary" onclick="useCustomTopic()">Use This</button>
                         </div>
                         <!-- Topic grid -->
                         <div id="svTopicsGrid" class="row g-2">
-                          <div class="col-12 text-muted small text-center py-3">Click "AI Suggest Topics" to generate ideas from your profile</div>
+                          <div class="col-12 text-muted small text-center py-3">Click "AI Suggest Topics" to generate ideas from your profile &amp; market demand</div>
                         </div>
                       </div>
                     </div>
@@ -1008,12 +1588,12 @@
                     <!-- Step 2: Format & options -->
                     <div class="card border-0 shadow-sm mb-4" id="svFormatPanel" style="display:none!important;">
                       <div class="card-header bg-white fw-bold border-0 py-3">
-                        <span class="badge bg-primary me-2">2</span>Format &amp; Options
+                        <span class="badge bg-primary me-2">2</span>Format &amp; Altitude Options
                         <span id="svSelectedTopicBadge" class="badge bg-light text-dark ms-2 small"></span>
                       </div>
                       <div class="card-body">
                         <div class="row g-3">
-                          <div class="col-md-4">
+                          <div class="col-md-3">
                             <label class="form-label small fw-bold">Platform</label>
                             <select id="svPlatform" class="form-select">
                               <option value="linkedin">LinkedIn</option>
@@ -1021,7 +1601,7 @@
                               <option value="twitter">Twitter / X</option>
                             </select>
                           </div>
-                          <div class="col-md-4">
+                          <div class="col-md-3">
                             <label class="form-label small fw-bold">Format</label>
                             <select id="svContentType" class="form-select">
                               <option value="article">Article (long-form)</option>
@@ -1029,13 +1609,23 @@
                               <option value="thread">Thread</option>
                             </select>
                           </div>
-                          <div class="col-md-4">
+                          <div class="col-md-3">
                             <label class="form-label small fw-bold">Tone</label>
                             <select id="svTone" class="form-select">
                               <option value="thought_leader">Thought Leader</option>
                               <option value="conversational">Conversational</option>
                               <option value="professional">Professional</option>
                               <option value="storytelling">Storytelling</option>
+                            </select>
+                          </div>
+                          <div class="col-md-3">
+                            <label class="form-label small fw-bold">Seniority Voice (L1–L4)</label>
+                            <select id="svAltitude" class="form-select">
+                              <option value="">Auto (Profile Calibrated)</option>
+                              <option value="L4">L4 — CXO / Board</option>
+                              <option value="L3">L3 — Director / VP</option>
+                              <option value="L2">L2 — Manager / Lead</option>
+                              <option value="L1">L1 — Specialist / IC</option>
                             </select>
                           </div>
                         </div>
@@ -1050,7 +1640,7 @@
                     <!-- Step 3: Live editor -->
                     <div class="card border-0 shadow-sm" id="svEditorPanel" style="display:none!important;">
                       <div class="card-header bg-white border-0 py-3 d-flex justify-content-between align-items-center">
-                        <span class="fw-bold"><span class="badge bg-primary me-2">3</span>Edit &amp; Publish</span>
+                        <span class="fw-bold"><span class="badge bg-primary me-2">3</span>Edit, Multiply &amp; Auto-Publish</span>
                         <div class="d-flex gap-2 align-items-center">
                           <span id="svAiScoreBadge" class="badge bg-success"></span>
                           <span id="svWordCountBadge" class="badge bg-light text-dark border"></span>
@@ -1078,7 +1668,7 @@
                               </div>
                             </div>
                           </div>
-                          <div class="form-text">Selected hook will replace the opening of your article</div>
+                          <div class="form-text">Selected hook will cleanly replace the opening hook of your article</div>
                         </div>
 
                         <!-- Body editor -->
@@ -1105,6 +1695,13 @@
                           <button class="btn btn-success" onclick="saveSocialDraft()">
                             <i class="fas fa-save me-1"></i>Save Draft
                           </button>
+                          <button class="btn btn-primary" onclick="autoPostPieceNow(svCurrentPieceId)" id="svAutoPublishArticleBtn">
+                            <i class="fas fa-robot me-1"></i>Auto-Post to LinkedIn Now
+                          </button>
+                          <button class="btn btn-outline-primary" onclick="repurposeCurrentArticle()" id="svRepurposeBtn"
+                            title="Slice this flagship article into 3 LinkedIn Posts (Contrarian Hook, Playbook, Debate) and schedule them for Tue/Wed/Thu">
+                            <i class="fas fa-clone me-1"></i>Multiply into 3 LinkedIn Posts
+                          </button>
                           <button class="btn btn-outline-secondary" onclick="copySocialContent()">
                             <i class="fas fa-copy me-1"></i>Copy All
                           </button>
@@ -1112,7 +1709,7 @@
                             <i class="fas fa-clock me-1"></i>Schedule
                           </button>
                           <button class="btn btn-outline-success" onclick="markSocialPublished()"
-                            title="Record that you manually posted this — does not auto-post">
+                            title="Record that you manually posted this">
                             <i class="fas fa-check-circle me-1"></i>Record as Published
                           </button>
                           <button class="btn btn-outline-danger ms-auto" onclick="discardSocialDraft()">
@@ -1124,7 +1721,7 @@
                         <div id="svArticlePublishSection" class="d-none mt-4 pt-3 border-top">
                           <div class="d-flex justify-content-between align-items-center mb-2">
                             <span class="small fw-bold text-uppercase text-muted"><i class="fas fa-paper-plane me-1"></i>Push to Platform</span>
-                            <span class="small text-muted">Copy content &amp; open the platform in one click — then paste and post</span>
+                            <span class="small text-muted">Auto-Post directly via Playwright or Copy &amp; Open in one click</span>
                           </div>
                           <div id="svArticlePublishTargets" class="row g-2"></div>
                         </div>
@@ -1134,29 +1731,50 @@
 
                   <!-- ── POST COMPOSER ─────────────────────────────────── -->
                   <div id="sv-post" class="social-panel d-none">
-                    <div class="d-flex justify-content-between align-items-center mb-4">
-                      <h4 class="mb-0 fw-bold"><i class="fab fa-linkedin me-2 text-primary"></i>Post Composer</h4>
+                    <div class="d-flex justify-content-between align-items-center mb-4 flex-wrap gap-2">
+                      <div>
+                        <h4 class="mb-0 fw-bold"><i class="fab fa-linkedin me-2 text-primary"></i>Post Composer</h4>
+                        <div class="text-muted small">High-Dwell LinkedIn Posts Calibrated for Portal Algorithm Reach</div>
+                      </div>
+                      <button class="btn btn-outline-primary btn-sm" onclick="suggestTopics()">
+                        <i class="fas fa-magic me-1"></i>Refresh AI Topics
+                      </button>
                     </div>
                     <div class="row g-4">
                       <div class="col-lg-5">
                         <div class="card border-0 shadow-sm">
                           <div class="card-body">
                             <label class="form-label small fw-bold text-uppercase text-muted">Topic or Idea</label>
-                            <input type="text" id="svPostTopic" class="form-control mb-3" placeholder="What do you want to post about?">
+                            <input type="text" id="svPostTopic" class="form-control mb-2" placeholder="What do you want to post about?">
+                            <div class="mb-3">
+                              <div class="extra-small text-muted fw-semibold mb-1">Or pick from your saved strategic topics:</div>
+                              <div id="svPostQuickTopics" class="d-flex flex-wrap gap-1" style="max-height:115px;overflow-y:auto;"></div>
+                            </div>
                             <div class="row g-2 mb-3">
-                              <div class="col-6">
+                              <div class="col-4">
                                 <label class="form-label small">Platform</label>
                                 <select id="svPostPlatform" class="form-select form-select-sm">
                                   <option value="linkedin">LinkedIn</option>
                                   <option value="twitter">Twitter / X</option>
                                 </select>
                               </div>
-                              <div class="col-6">
+                              <div class="col-4">
                                 <label class="form-label small">Tone</label>
                                 <select id="svPostTone" class="form-select form-select-sm">
                                   <option value="thought_leader">Thought Leader</option>
                                   <option value="conversational">Conversational</option>
                                   <option value="storytelling">Storytelling</option>
+                                  <option value="professional">Professional</option>
+                                </select>
+                              </div>
+                              <div class="col-4">
+                                <label class="form-label small">Altitude</label>
+                                <select id="svPostAltitude" class="form-select form-select-sm">
+                                  <option value="">Auto</option>
+                                  <option value="L4">L4 CXO</option>
+                                  <option value="L3">L3 Dir/VP</option>
+                                  <option value="L2">L2 Lead</option>
+                                  <option value="L1">L1 Spec</option>
                                 </select>
                               </div>
                             </div>
@@ -1187,17 +1805,18 @@
                           <div id="svPostPublishSection" class="d-none px-3 py-3 border-top">
                             <div class="d-flex justify-content-between align-items-center mb-2">
                               <span class="small fw-bold text-uppercase text-muted"><i class="fas fa-paper-plane me-1"></i>Push to Platform</span>
-                              <span class="small text-muted">Copy content &amp; open the platform in one click</span>
+                              <span class="small text-muted">Auto-Post via Playwright or Copy &amp; Open</span>
                             </div>
                             <div id="svPostPublishTargets" class="row g-2"></div>
                           </div>
 
                           <div class="card-footer bg-white border-0 d-flex gap-2 pb-3 flex-wrap">
                             <button class="btn btn-success btn-sm" onclick="savePostDraft()"><i class="fas fa-save me-1"></i>Save</button>
+                            <button class="btn btn-primary btn-sm" onclick="autoPostPieceNow(svPostPieceId)" id="svAutoPublishPostBtn"><i class="fas fa-robot me-1"></i>Auto-Post Now</button>
                             <button class="btn btn-outline-secondary btn-sm" onclick="copyPostContent()"><i class="fas fa-copy me-1"></i>Copy All</button>
                             <button class="btn btn-outline-primary btn-sm" onclick="schedulePost()"><i class="fas fa-clock me-1"></i>Schedule</button>
                             <button class="btn btn-outline-success btn-sm ms-auto" onclick="markPostPublished()"
-                              title="Record that you manually posted this — does not auto-post">
+                              title="Record that you manually posted this">
                               <i class="fas fa-check-circle me-1"></i>Record as Published
                             </button>
                           </div>
@@ -1271,7 +1890,10 @@
                     <div class="d-flex justify-content-between align-items-center mb-4">
                         <div>
                             <h2>Job Sources</h2>
-                            <p class="text-muted small mb-0"><i class="fas fa-info-circle me-1"></i>Sources are filtered by your selected country.</p>
+                            <p class="text-muted small mb-0">
+                                <i class="fas fa-info-circle me-1"></i>Sources are filtered by your selected country.
+                                <span class="badge bg-light text-dark border ms-2" id="lastSyncSourcesBadge"><i class="fas fa-clock text-primary me-1"></i>Last Synced: <span id="lastSyncSourcesTime">Loading...</span></span>
+                            </p>
                         </div>
                         <div class="d-flex align-items-center gap-2">
                             <select id="sourceCountrySelect" class="form-select form-select-sm" style="width: 180px;">
@@ -1303,6 +1925,107 @@
                     </div>
                 </section>
             </div>
+
+            <!-- Admin & System Setup Tab -->
+            <div class="tab-pane fade" id="tab-admin" role="tabpanel">
+                <section id="adminConsoleSection" class="mb-5">
+                    <div class="d-flex justify-content-between align-items-center flex-wrap gap-3 mb-4">
+                        <div>
+                            <h2 class="text-white fw-bold mb-1"><i class="fas fa-cogs me-2"></i>Admin &amp; Platform Setup</h2>
+                            <p class="text-white opacity-75 small mb-0">
+                                Manage global 3-tier talent ontologies (ESCO / Lightcast / O*NET), monthly auto-sync schedules, and system diagnostics.
+                            </p>
+                        </div>
+                        <div class="d-flex gap-2">
+                            <button class="btn btn-light fw-semibold btn-sm px-3" type="button" id="btnOntologyRollup" onclick="rollupOntologyToMatrix()">
+                                <i class="fas fa-level-up-alt text-primary me-1"></i>Classify &amp; Roll-up User Skills
+                            </button>
+                            <button class="btn btn-warning fw-bold btn-sm px-3" type="button" id="btnOntologySyncNow" onclick="triggerOntologySyncNow()">
+                                <i class="fas fa-sync-alt me-1"></i>Sync Standards Now (ESCO + Market)
+                            </button>
+                        </div>
+                    </div>
+
+                    <!-- KPI Row -->
+                    <div class="row g-3 mb-4">
+                        <div class="col-md-3">
+                            <div class="card border-0 shadow-sm h-100">
+                                <div class="card-body">
+                                    <div class="text-muted extra-small text-uppercase fw-bold">Active Ontology Nodes</div>
+                                    <div class="fs-3 fw-bold text-primary mt-1" id="adminOntTotalNodes">--</div>
+                                    <div class="small text-muted" id="adminOntBreakdown">L1 Pillars &bull; L2 Capabilities &bull; L3 Tools</div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <div class="card border-0 shadow-sm h-100">
+                                <div class="card-body">
+                                    <div class="text-muted extra-small text-uppercase fw-bold">Standards Baseline</div>
+                                    <div class="fs-6 fw-bold text-dark mt-2" id="adminOntVersion">ESCO v1.2 + Lightcast</div>
+                                    <div class="small text-success mt-1"><i class="fas fa-globe-europe me-1"></i>EN / DE / FR / IT Mapped</div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <div class="card border-0 shadow-sm h-100">
+                                <div class="card-body">
+                                    <div class="text-muted extra-small text-uppercase fw-bold">Monthly Auto-Sync Schedule</div>
+                                    <div class="fs-6 fw-bold text-dark mt-2" id="adminOntLastSync">Checking...</div>
+                                    <div class="small text-muted mt-1" id="adminOntNextSync">Cadence: Every 30 days</div>
+                                </div>
+                            </div>
+                        </div>
+                        <div class="col-md-3">
+                            <div class="card border-0 shadow-sm h-100">
+                                <div class="card-body">
+                                    <div class="text-muted extra-small text-uppercase fw-bold">System &amp; Governance Tools</div>
+                                    <div class="d-grid gap-1 mt-2">
+                                        <button class="btn btn-xs btn-outline-secondary text-start" onclick="showProfileMapping()">
+                                            <i class="fas fa-project-diagram me-1"></i>Inspect Scoring Governance Map
+                                        </button>
+                                        <button class="btn btn-xs btn-outline-secondary text-start" onclick="document.getElementById('tab-sources-btn').click()">
+                                            <i class="fas fa-link me-1"></i>Manage Job Sources &amp; Crawlers
+                                        </button>
+                                    </div>
+                                </div>
+                            </div>
+                        </div>
+                    </div>
+
+                    <!-- 3-Tier Ontology Hierarchy Table -->
+                    <div class="card border-0 shadow-sm">
+                        <div class="card-header bg-white py-3 d-flex justify-content-between align-items-center flex-wrap gap-2">
+                            <div>
+                                <h5 class="mb-0 fw-bold"><i class="fas fa-sitemap me-2 text-primary"></i>Global 3-Tier Capability &amp; Skill Ontology</h5>
+                                <small class="text-muted">Level 1 (Executive Pillar) &rarr; Level 2 (Systemic Capability on CV) &rarr; Level 3 (Granular Tools &amp; Frameworks for ATS Matching)</small>
+                            </div>
+                            <span class="badge bg-success bg-opacity-10 text-success border border-success border-opacity-25">
+                                <i class="fas fa-clock me-1"></i>Background Daemon: Auto-Syncs Every 30 Days
+                            </span>
+                        </div>
+                        <div class="card-body p-0">
+                            <div class="table-responsive">
+                                <table class="table table-hover align-middle mb-0">
+                                    <thead class="table-light small text-uppercase text-muted">
+                                        <tr>
+                                            <th class="ps-3">Level 1 Pillar</th>
+                                            <th>Level 2 Capability / Competence</th>
+                                            <th>Standard &amp; ISCO-08</th>
+                                            <th class="text-center">Market Demand</th>
+                                            <th class="pe-3">Level 3 Child Skills &amp; Tools (Roll-up Evidence)</th>
+                                        </tr>
+                                    </thead>
+                                    <tbody id="adminOntologyTableBody">
+                                        <tr>
+                                            <td colspan="5" class="text-center py-4 text-muted">Loading ontology hierarchy...</td>
+                                        </tr>
+                                    </tbody>
+                                </table>
+                            </div>
+                        </div>
+                    </div>
+                </section>
+            </div>
         </div>
     </div>
 
@@ -1328,7 +2051,7 @@
                         <span class="api-status online"></span>
                         <span id="apiStatusDetail">Backend API: Ready</span>
                         <div class="mt-2">
-                            <small class="text-muted">Base URL: <code id="apiUrl">http://localhost:8010</code></small>
+                            <small class="text-muted">Base URL: <code id="apiUrl">http://localhost:8005</code></small>
                         </div>
                     </div>
                 </div>
@@ -1337,6 +2060,56 @@
     </footer>
 
     <!-- Login Modal -->
+    <!-- Profile mapping: the same person seen two ways — everything we hold,
+         and the much narrower set of keywords matching actually uses. A field
+         the user filled in that does not reach `governance` has no effect on
+         which jobs they see, and that was previously invisible. -->
+    <div class="modal fade" id="profileMapModal" tabindex="-1">
+      <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+          <div class="modal-header">
+            <div>
+              <h5 class="modal-title mb-0">How your profile is mapped</h5>
+              <small class="text-muted">What we hold, and what matching actually uses</small>
+            </div>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body" id="pmBody">
+            <div class="text-center py-5 text-muted">Loading…</div>
+          </div>
+          <div class="modal-footer">
+            <button class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
+    <!-- Job inspection: everything captured, and everything missing.
+         Exists to make extraction quality visible before anyone tunes scoring
+         against it — the catalogue can look healthy at 95% description coverage
+         while almost every derived field is empty. -->
+    <div class="modal fade" id="jobDetailModal" tabindex="-1">
+      <div class="modal-dialog modal-xl modal-dialog-scrollable">
+        <div class="modal-content">
+          <div class="modal-header">
+            <div>
+              <h5 class="modal-title mb-0" id="jdTitle">Job detail</h5>
+              <small class="text-muted" id="jdSubtitle"></small>
+            </div>
+            <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          </div>
+          <div class="modal-body" id="jdBody">
+            <div class="text-center py-5 text-muted">Loading…</div>
+          </div>
+          <div class="modal-footer">
+            <a href="#" id="jdOpenPosting" target="_blank" rel="noopener noreferrer"
+               class="btn btn-outline-primary btn-sm">Open the posting</a>
+            <button class="btn btn-secondary btn-sm" data-bs-dismiss="modal">Close</button>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div class="modal fade" id="loginModal" tabindex="-1">
         <div class="modal-dialog">
             <div class="modal-content">
@@ -1604,9 +2377,14 @@
     <div class="modal fade" id="profileModal" tabindex="-1">
         <div class="modal-dialog modal-xl">
             <div class="modal-content">
-                <div class="modal-header bg-dark text-white">
-                    <h5 class="modal-title"><i class="fas fa-user-edit me-2"></i>Edit Professional Profile</h5>
-                    <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                <div class="modal-header bg-dark text-white d-flex justify-content-between align-items-center">
+                    <h5 class="modal-title mb-0"><i class="fas fa-user-edit me-2"></i>Edit Professional Profile</h5>
+                    <div class="d-flex align-items-center gap-2">
+                        <button type="button" class="btn btn-sm btn-outline-success text-white border-success" onclick="downloadMasterCV('print')">
+                            <i class="fas fa-file-pdf me-1"></i>Download / Print CV
+                        </button>
+                        <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+                    </div>
                 </div>
                 <div class="modal-body bg-light">
                     <div class="row">
@@ -1652,7 +2430,7 @@
                                         </li>
                                         <li class="nav-item">
                                             <button class="nav-link" id="skills-tab" data-bs-toggle="tab"
-                                                data-bs-target="#skills" type="button">Skills</button>
+                                                data-bs-target="#skills" type="button">Competency Matrix &amp; Skills</button>
                                         </li>
                                         <li class="nav-item">
                                             <button class="nav-link" id="languages-tab" data-bs-toggle="tab"
@@ -1706,6 +2484,36 @@
                                                         <input type="text" class="form-control" name="work_auth" placeholder="e.g. C Permit">
                                                     </div>
                                                 </div>
+                                                <div class="row g-3 mb-3">
+                                                    <div class="col-md-6">
+                                                        <label class="form-label">Gender <small class="text-muted">(used to fill application forms)</small></label>
+                                                        <select class="form-select" name="gender">
+                                                            <option value="">— not set: forms that require it will stop —</option>
+                                                            <option value="Male">Male</option>
+                                                            <option value="Female">Female</option>
+                                                            <option value="Prefer not to say">Prefer not to say</option>
+                                                        </select>
+                                                    </div>
+                                                    <div class="col-md-6">
+                                                        <label class="form-label">Salutation <small class="text-muted">(Mr/Herr/Monsieur…)</small></label>
+                                                        <select class="form-select" name="salutation">
+                                                            <option value="">— not set —</option>
+                                                            <option value="Mr">Mr / Herr / Monsieur</option>
+                                                            <option value="Ms">Ms / Frau / Madame</option>
+                                                            <option value="Dr">Dr</option>
+                                                        </select>
+                                                    </div>
+                                                </div>
+                                                <div class="row g-3 mb-3">
+                                                    <div class="col-md-12">
+                                                        <label class="form-label">After an application, may employers keep my data for other openings? <small class="text-muted">(answered on every form that asks)</small></label>
+                                                        <select class="form-select" name="data_retention">
+                                                            <option value="">— not set: forms that require it will stop —</option>
+                                                            <option value="delete">No — delete it after this application</option>
+                                                            <option value="keep">Yes — keep me in their talent pool</option>
+                                                        </select>
+                                                    </div>
+                                                </div>
                                                 <div class="mb-3">
                                                     <label class="form-label">Summary</label>
                                                     <textarea class="form-control" name="summary" rows="4"></textarea>
@@ -1735,19 +2543,51 @@
                                             </button>
                                         </div>
 
-                                        <!-- Skills -->
+                                        <!-- Competency Matrix & Skills -->
                                         <div class="tab-pane fade" id="skills">
-                                            <div class="mb-3">
-                                                <label class="form-label">Add New Skill</label>
-                                                <div class="input-group">
-                                                    <input type="text" id="newSkillInput" class="form-control"
-                                                        placeholder="e.g. Python, PROJECT MANAGEMENT">
-                                                    <button class="btn btn-outline-primary" type="button"
-                                                        onclick="addNewSkill()">Add</button>
+                                            <!-- Part A: Executive Competency Matrix (Displayed on Downloaded CV) -->
+                                            <div class="card border shadow-sm mb-4">
+                                                <div class="card-header bg-white d-flex justify-content-between align-items-center flex-wrap gap-2 py-2">
+                                                    <div>
+                                                        <h6 class="mb-0 fw-bold text-dark"><i class="fas fa-th-large me-2 text-primary"></i>Executive Competency Matrix (Shown on CV)</h6>
+                                                        <small class="text-muted">Curated 3-pillar executive matrix displayed on your Master CV &amp; PDF exports instead of a raw tag cloud.</small>
+                                                    </div>
+                                                    <div class="d-flex gap-1">
+                                                        <button class="btn btn-sm btn-outline-secondary" type="button" onclick="resetMatrixToRecommended()" title="Restore default 3 executive pillars">
+                                                            <i class="fas fa-magic me-1"></i>Recommended
+                                                        </button>
+                                                        <button class="btn btn-sm btn-outline-primary" type="button" onclick="addMatrixPillar()">
+                                                            <i class="fas fa-plus me-1"></i>Pillar
+                                                        </button>
+                                                        <button class="btn btn-sm btn-success fw-semibold" type="button" onclick="saveCompetencyMatrix()">
+                                                            <i class="fas fa-save me-1"></i>Save Matrix
+                                                        </button>
+                                                    </div>
+                                                </div>
+                                                <div class="card-body bg-light p-3" id="executiveMatrixEditor">
+                                                    <!-- Pillars injected dynamically -->
                                                 </div>
                                             </div>
-                                            <div id="skillsBadges" class="d-flex flex-wrap gap-2">
-                                                <!-- Skills will be injected here -->
+
+                                            <!-- Part B: ATS & Alignment Skill Bank -->
+                                            <div class="card border shadow-sm">
+                                                <div class="card-header bg-white py-2">
+                                                    <h6 class="mb-0 fw-bold text-dark"><i class="fas fa-tags me-2 text-secondary"></i>ATS &amp; Alignment Skill Bank (Used for Job Matching)</h6>
+                                                    <small class="text-muted">Use the <strong>+ Matrix</strong> menu on any skill below to promote it into an Executive Competency Matrix pillar.</small>
+                                                </div>
+                                                <div class="card-body">
+                                                    <div class="mb-3">
+                                                        <div class="input-group input-group-sm">
+                                                            <input type="text" id="newSkillInput" class="form-control"
+                                                                placeholder="Add ATS/matching keyword (e.g. Python, TOGAF, ServiceNow)">
+                                                            <button class="btn btn-outline-primary" type="button"
+                                                                onclick="addNewSkill()">Add Keyword</button>
+                                                        </div>
+                                                    </div>
+                                                    <div id="skillsBadges" class="d-flex flex-wrap gap-2">
+                                                        <!-- Skills will be injected here -->
+                                                    </div>
+                                                </div>
                                             </div>
                                         </div>
 
@@ -1783,10 +2623,19 @@
                         </div>
                     </div>
                 </div>
-                <div class="modal-footer">
-                    <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
-                    <button type="button" class="btn btn-success" onclick="loadDashboardData()">Refresh
-                        Dashboard</button>
+                <div class="modal-footer d-flex justify-content-between align-items-center">
+                    <div>
+                        <button type="button" class="btn btn-outline-success" onclick="downloadMasterCV('print')">
+                            <i class="fas fa-file-pdf me-1"></i>Download / Print Master CV (PDF)
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm ms-2" onclick="downloadMasterCV('text')">
+                            <i class="fas fa-file-alt me-1"></i>Download Plain Text
+                        </button>
+                    </div>
+                    <div>
+                        <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">Close</button>
+                        <button type="button" class="btn btn-success" onclick="loadDashboardData()">Refresh Dashboard</button>
+                    </div>
                 </div>
             </div>
         </div>
@@ -1826,8 +2675,8 @@
 
     <!-- Application Material Modal (View/Edit CV and Cover Letter) -->
     <div class="modal fade" id="applicationModal" tabindex="-1">
-        <div class="modal-dialog modal-xl modal-dialog-scrollable">
-            <div class="modal-content border-0 shadow-lg">
+        <div class="modal-dialog modal-dialog-scrollable" style="max-width: 96vw; width: 96vw; margin: 1.5vh auto;">
+            <div class="modal-content border-0 shadow-lg" style="min-height: 94vh;">
                 <div class="modal-header bg-primary text-white">
                     <h5 class="modal-title" id="appModalTitle">
                         <i class="fas fa-file-signature me-2"></i>Prepare Application Materials
@@ -1844,9 +2693,10 @@
 
                     <!-- Editor State -->
                     <div id="appEditorState">
-                        <div class="row g-4">
+                        <div id="appStaleAlert" class="mb-3" style="display: none;"></div>
+                        <div class="row g-3">
                             <!-- Left: Profile & Context -->
-                            <div class="col-lg-4">
+                            <div class="col-lg-3">
                                 <div class="card border-0 shadow-sm h-100">
                                     <div class="card-body">
                                         <h6 class="text-uppercase text-muted fw-bold mb-3 small">Job Context</h6>
@@ -1863,10 +2713,13 @@
                                                 Job Description
                                                 <span id="appJobDescStatus" class="badge bg-warning text-dark ms-2 small" style="display:none;">Missing — paste to enable tailoring</span>
                                             </label>
-                                            <textarea id="appJobDescription" class="form-control form-control-sm" rows="8"
+                                            <textarea id="appJobDescription" class="form-control form-control-sm" rows="6"
                                                 placeholder="Paste the full job description here. Required for AI to tailor your CV and Cover Letter to this specific role.&#10;&#10;Without it, the AI generates a generic document."></textarea>
-                                            <div class="form-text text-muted small">Used only for AI tailoring. Stored with this job.</div>
+                                            <div class="form-text text-muted small mb-3">Used only for AI tailoring. Stored with this job.</div>
                                         </div>
+
+                                        <!-- Structured Intelligence & Company Challenges -->
+                                        <div id="appIntelligenceCard" class="mb-3"></div>
 
                                         <hr>
 
@@ -1882,11 +2735,9 @@
                                     </div>
                                 </div>
                             </div>
-
-                            <div id="appStaleAlert" class="mb-3" style="display: none;"></div>
                             
                             <!-- Right: The Materials Editor -->
-                            <div class="col-lg-8">
+                            <div class="col-lg-9">
                                 <ul class="nav nav-pills mb-3 bg-white p-2 rounded shadow-sm" role="tablist">
                                     <li class="nav-item flex-fill">
                                         <button class="nav-link active w-100" data-bs-toggle="pill" data-bs-target="#tab-cv-editor">
@@ -1896,6 +2747,11 @@
                                     <li class="nav-item flex-fill">
                                         <button class="nav-link w-100" data-bs-toggle="pill" data-bs-target="#tab-cl-editor">
                                             <i class="fas fa-envelope-open-text me-2"></i>Cover Letter
+                                        </button>
+                                    </li>
+                                    <li class="nav-item flex-fill">
+                                        <button class="nav-link w-100" data-bs-toggle="pill" data-bs-target="#tab-cv-diff">
+                                            <i class="fas fa-code-compare me-2"></i>1-Click Tailoring Diff
                                         </button>
                                     </li>
                                 </ul>
@@ -1910,7 +2766,7 @@
                                             <div class="card-body p-0">
                                                 <div class="cv-live-container d-flex" style="min-height: 850px; background: white; font-family: 'Inter', sans-serif; box-shadow: inset 0 0 10px rgba(0,0,0,0.05);">
                                                     <!-- Main Content (Left) -->
-                                                    <div class="cv-main-content flex-grow-1 p-5 overflow-auto" style="height: 850px;">
+                                                    <div class="cv-main-content flex-grow-1 p-4 overflow-auto" style="height: 850px; min-width: 0;">
                                                         <div class="cv-header mb-5">
                                                             <input type="text" id="cvEditorName" class="form-control form-control-lg fw-bold border-0 p-0 mb-1" style="font-size: 40px; color: #1a1a1a; letter-spacing: -1px;" placeholder="Full Name">
                                                             <input type="text" id="cvEditorTagline" class="form-control border-0 p-0 text-muted" style="font-size: 20px;" placeholder="Target Role / Tagline">
@@ -1951,7 +2807,7 @@
                                                     </div>
 
                                                     <!-- Sidebar (Right) -->
-                                                    <div class="cv-sidebar p-4 border-start" style="width: 320px; background-color: #f7f7f7; overflow-y: auto; height: 850px;">
+                                                    <div class="cv-sidebar p-4 border-start" style="width: 290px; min-width: 290px; flex-shrink: 0; background-color: #f7f7f7; overflow-y: auto; height: 850px;">
                                                         <div class="cv-photo-container mb-5 text-center p-3 bg-white shadow-sm rounded">
                                                             <div id="cvEditorPhotoPreview" class="mx-auto overflow-hidden rounded" style="width: 150px; height: 150px; background-color: #eee; display: flex; align-items: center; justify-content: center;">
                                                                 <img id="cvEditorPhotoImg" src="" alt="Profile" style="width: 100%; height: 100%; object-fit: cover; display: none;">
@@ -2029,6 +2885,23 @@
                                             </div>
                                         </div>
                                     </div>
+                                    <div class="tab-pane fade" id="tab-cv-diff">
+                                        <div class="card border-0 shadow-sm">
+                                            <div class="card-header bg-white d-flex justify-content-between align-items-center py-3 border-bottom">
+                                                <div>
+                                                    <span class="fw-bold text-primary"><i class="fas fa-code-compare me-2"></i>1-Click Tailoring Diff &amp; Human Verification Gate</span>
+                                                    <div class="extra-small text-muted">Inspect how your Master CV was dynamically re-ranked, terminology-synchronized, and weighted ($W_i$) for this role before submitting.</div>
+                                                </div>
+                                                <span class="badge bg-success-subtle text-success border border-success-subtle">Zero-Hallucination Verified</span>
+                                            </div>
+                                            <div class="card-body p-4" id="cvTailoringDiffContainer" style="max-height: 800px; overflow-y: auto;">
+                                                <div class="text-center text-muted py-5">
+                                                    <i class="fas fa-code-compare fa-2x mb-2 opacity-50"></i>
+                                                    <p class="small mb-0">Prepare or regenerate materials to view the 1-Click Tailoring Diff &amp; Proof-Point Re-Ranking Audit.</p>
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
                                 </div>
                             </div>
                         </div>
@@ -2055,7 +2928,7 @@
 
     <!-- Intervention Modal — Auto-Apply Feedback Loop -->
     <div class="modal fade" id="interventionModal" tabindex="-1" data-bs-backdrop="static">
-        <div class="modal-dialog modal-dialog-centered">
+        <div class="modal-dialog modal-dialog-centered modal-lg">
             <div class="modal-content border-0 shadow-lg">
                 <div class="modal-header border-0" style="background: linear-gradient(135deg, #f59e0b, #d97706); color: white;">
                     <h5 class="modal-title fw-bold">
@@ -2067,6 +2940,30 @@
                         <i class="fas fa-robot fa-3x text-warning opacity-75"></i>
                     </div>
                     <p id="interventionMessage" class="text-center mb-4 lead" style="font-size: 0.95rem;"></p>
+
+                    <!--
+                      MT-1: the apply browser runs headless, so this is where
+                      the user sees the page the agent stopped on. Before this,
+                      the only view of it was a Chromium window on the server's
+                      desktop — unreachable even locally, because the session
+                      closes before the user is asked anything.
+                    -->
+                    <div id="interventionPageBox" class="mb-4" style="display:none;">
+                        <div class="d-flex justify-content-between align-items-center mb-2">
+                            <label class="form-label small fw-bold text-muted mb-0">
+                                <i class="fas fa-camera me-1"></i>What the agent was looking at
+                            </label>
+                            <a id="interventionPageLink" href="#" target="_blank" rel="noopener noreferrer"
+                               class="small text-decoration-none" style="display:none;">
+                                Open this page yourself <i class="fas fa-external-link-alt ms-1"></i>
+                            </a>
+                        </div>
+                        <div class="border rounded bg-light overflow-auto" style="max-height: 300px;">
+                            <img id="interventionScreenshot" class="w-100" alt="The page where auto-apply stopped">
+                        </div>
+                        <div id="interventionPageTitle" class="small text-muted mt-1"></div>
+                        <div id="interventionFields" class="mt-3"></div>
+                    </div>
 
                     <!-- Live Log -->
                     <div class="bg-dark rounded p-3 mb-4" style="max-height: 140px; overflow-y: auto; font-size: 0.75rem;">
@@ -2122,7 +3019,7 @@
     <script src="https://cdn.jsdelivr.net/npm/bootstrap@5.3.0/dist/js/bootstrap.bundle.min.js"></script>
 
     <!-- Custom Script -->
-    <script src="app.js?v=3"></script>
+    <script src="app.js?v=12"></script>
     <script src="social_visibility.js?v=1"></script>
 
     <script>

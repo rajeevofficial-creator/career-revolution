@@ -2,10 +2,10 @@
 echo Opening Career Revolution Frontend...
 echo.
 echo Make sure the backend is running first!
-echo Backend: http://localhost:8000
+echo Backend: http://localhost:8010
 echo.
 echo Opening frontend in browser...
-start "" "simple_frontend\index.html"
+start "" "http://localhost:8010"
 echo.
 echo Frontend opened!
 echo.

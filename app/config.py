@@ -2,8 +2,11 @@
 Configuration settings for Career Revolution.
 """
 
+import logging
 import os
 from typing import Optional
+
+from pydantic import field_validator
 from pydantic_settings import BaseSettings
 
 class Settings(BaseSettings):
@@ -30,14 +33,22 @@ class Settings(BaseSettings):
     app_url: str = os.getenv("APP_URL", "http://localhost:8000")
     frontend_url: str = os.getenv("FRONTEND_URL", "http://localhost")
     
-    # LLM Provider — "gemini" or "claude". Determines which provider all agents use.
-    llm_provider: str = os.getenv("LLM_PROVIDER", "gemini")
-
-    # Gemini AI
+    # ── LLM providers ────────────────────────────────────────────────────────
+    # Fixed policy, deliberately NOT a runtime choice:
+    #
+    #   DeepSeek  all text work
+    #   Gemini    vision only (screenshots, scanned documents)
+    #
+    # There is no `llm_provider` setting any more. It used to select Gemini or
+    # Claude for everything, which meant the same task could bill to different
+    # vendors on different days and nobody could answer what a feature cost.
+    # Claude/Anthropic support was removed rather than left dormant: an unused
+    # code path that can still spend money is a liability, not flexibility.
+    #
+    # Enforcement lives in app/services/llm_budget.py — an unrecognised provider
+    # raises rather than falling back, and every call is capped and metered.
+    deepseek_api_key: Optional[str] = os.getenv("DEEPSEEK_API_KEY")
     gemini_api_key: Optional[str] = os.getenv("GEMINI_API_KEY")
-
-    # Anthropic (Claude)
-    anthropic_api_key: Optional[str] = os.getenv("ANTHROPIC_API_KEY")
     
     # Discovery & Extraction APIs
     serper_api_key: Optional[str] = os.getenv("SERPER_API_KEY")
@@ -47,6 +58,45 @@ class Settings(BaseSettings):
     # Security
     credential_encryption_key: Optional[str] = os.getenv("CREDENTIAL_ENCRYPTION_KEY")
     
+    # ── Auto-apply browser ───────────────────────────────────────────────────
+    #
+    # Headless by default (MT-1). It used to be `headless=False`, hardcoded:
+    # the Chromium window opened on the *server's* desktop, and the error text
+    # told the user to "check the browser window" they had no way to reach. On
+    # a hosted instance there is no desktop to open it on at all, so this was
+    # the single change that made more than one account impossible.
+    #
+    # When the agent gets stuck it now captures a screenshot and the page's
+    # form fields before closing, and the intervention modal shows them — the
+    # user sees what the agent saw, wherever the server is running.
+    #
+    # Set `AUTO_APPLY_HEADLESS=false` to watch a run locally while debugging a
+    # portal. That is a developer affordance, not a supported mode: nothing in
+    # the product may depend on a human being able to see that window.
+    #
+    # Parsed by `_parse_headless` below rather than by pydantic's own bool
+    # coercion, which raises on anything outside its known token list. A
+    # mistyped debug flag must not take the whole server down, and — more
+    # importantly — must never be read as "open a window": only the explicit
+    # off-switches below turn headless off, and anything else stays headless
+    # with a warning (§0.2 rule 4, degrade safely).
+    auto_apply_headless: bool = True
+
+    @field_validator("auto_apply_headless", mode="before")
+    @classmethod
+    def _parse_headless(cls, v):
+        if isinstance(v, bool) or v is None:
+            return True if v is None else v
+        token = str(v).strip().lower()
+        if token in ("false", "0", "no", "off"):
+            return False
+        if token not in ("true", "1", "yes", "on", ""):
+            logging.getLogger(__name__).warning(
+                "AUTO_APPLY_HEADLESS=%r is not a recognised value; "
+                "keeping the apply browser headless.", v,
+            )
+        return True
+
     # File upload
     upload_base_path: str = "uploads"
     max_upload_size_mb: int = 10
@@ -59,13 +109,55 @@ class Settings(BaseSettings):
 # Create settings instance
 settings = Settings()
 
+# RETIRED — do not reintroduce.
+#
+# Alignment used to select candidates with
+# `first_seen_at >= now - JOB_ALIGNMENT_WINDOW_DAYS`. The window was a proxy for
+# freshness, and it stranded rows: 679 eligible matches sat outside it holding a
+# score of 0 that no amount of re-running could ever refresh, because the query
+# that would rescore them excluded them by construction.
+#
+# Freshness now belongs where it is actually known — Stage 1 capture records
+# `posted_at` / `last_seen_at`, and Stage 2 retires postings that left their
+# source. Alignment therefore scores every live job, full stop. Bounding the
+# work by *age* was solving the wrong problem; `is_live` bounds it correctly.
+#
+# JOB_ALIGNMENT_WINDOW_DAYS = ...
+
+# Minimum alignment score for a job to appear under "My Matches".
+#
+# Eligibility (Stage 3) decides whether a job is a candidate at all; this only
+# controls how far down the ranking the default view reaches. A NULL score means
+# "not yet scored" and is never silently treated as below the floor.
+ALIGNMENT_SCORE_FLOOR = int(
+    os.getenv("ALIGNMENT_SCORE_FLOOR", os.getenv("MATCH_SCORE_FLOOR", "50"))
+)
+
+#: Deprecated alias, kept so an old import fails loudly at the name rather than
+#: silently reading a different value. Remove once nothing references it.
+MATCH_SCORE_FLOOR = ALIGNMENT_SCORE_FLOOR
+
 # Heuristic Discovery Engine Scoring Weights
 HEURISTIC_WEIGHTS = {
     "BASE_SCORE": 25,
-    "TITLE_MATCH": 30,
+    "TITLE_MATCH": 30,          # exact tier-1 target title
+    "TITLE_ROLE_MATCH": 24,     # same discipline AND same level, different wording
+    "TITLE_PARTIAL_MATCH": 12,  # right discipline, level unclear
     "SENIORITY_MATCH": 15,
     "LOCATION_MATCH": 15,
     "INDUSTRY_MATCH": 15,
     "SKILLS_MATCH": 20,
-    "DESCRIPTION_MATCH": 25
+    "DESCRIPTION_MATCH": 25,
+    # Applied to the corroborating signals when the TITLE shows no relevance to
+    # the target discipline. Without it, base + location + skills + description
+    # reaches 100 and an "HR manager" ties with a genuine IT Director role.
+    # Generic overlap is corroborating evidence, not primary evidence.
+    #
+    # Scaling rather than a flat ceiling: a ceiling collapsed 1,150 jobs onto one
+    # value and destroyed all ordering among them. This bounds the no-title band
+    # at 70 while preserving order inside it.
+    "NO_DISCIPLINE_FACTOR": 0.5,
+    # Right field, wrong or unclear level. "Intern - Technology Consulting"
+    # matched the discipline, landed in the unscaled band and scored 97.
+    "DISCIPLINE_ONLY_FACTOR": 0.75,
 }

@@ -940,9 +940,15 @@ class TestAutoApply:
     def test_tc_auto_02_apply_already_applying_returns_409(
         self, client, db, prepared_application
     ):
-        """TC-AUTO-02 Concurrent apply attempt (status=applying) → 409 Conflict."""
-        prepared_application.status = "applying"
-        db.commit()
+        """TC-AUTO-02 Concurrent apply attempt -> 409 Conflict.
+
+        Since APP-1 the guard is an active apply task for the user, not the
+        `applying` status alone: a status with no task behind it was orphaned
+        by a crash and used to lock the application out forever.
+        """
+        from app.services.task_runner import create_task
+
+        create_task(db, prepared_application.user_id, "auto_apply")
         res = client.post(f"/applications/{prepared_application.id}/apply")
         assert res.status_code == 409
 
@@ -962,55 +968,64 @@ class TestAutoApply:
         assert res.status_code == 400
         assert "URL" in res.json()["detail"]
 
-    def test_tc_auto_04_successful_apply_returns_200(self, client, prepared_application):
-        """TC-AUTO-04 Auto-apply succeeds → HTTP 200 with status=applied."""
-        with patch("app.main.AutoApplyAgent") as MockAgent:
-            mock_instance = MagicMock()
-            mock_instance.run_automation = AsyncMock(return_value={
-                "status": "success",
-                "message": "Application submitted via LinkedIn Easy Apply",
-                "screenshot_path": "scratch/apply_confirm_99.png",
-            })
-            MockAgent.return_value = mock_instance
-            res = client.post(f"/applications/{prepared_application.id}/apply")
-        assert res.status_code == 200
-        assert res.json()["status"] == "success"
+    def test_tc_auto_04_successful_apply_returns_202_with_a_task(
+        self, client, request, prepared_application
+    ):
+        """TC-AUTO-04 Auto-apply is queued -> 202 with a task id (APP-1).
 
-    def test_tc_auto_05_agent_error_returns_500(self, client, prepared_application):
-        """TC-AUTO-05 Auto-apply agent crashes → HTTP 500."""
-        with patch("app.main.AutoApplyAgent") as MockAgent:
-            mock_instance = MagicMock()
-            mock_instance.run_automation = AsyncMock(return_value={
-                "status": "error",
-                "message": "Browser crashed unexpectedly",
-            })
-            MockAgent.return_value = mock_instance
-            res = client.post(f"/applications/{prepared_application.id}/apply")
-        assert res.status_code == 500
+        It used to run inside the request and answer 200 with the outcome, which
+        a multi-minute run never reached before the browser gave up.
+        """
+        res = client.post(f"/applications/{prepared_application.id}/apply")
+        assert res.status_code == 202, res.text
+        assert res.json()["task_id"]
+        assert len(request.node.launched) == 1
+
+    async def test_tc_auto_05_agent_error_releases_the_application(
+        self, db, prepared_application
+    ):
+        """TC-AUTO-05 The agent crashes -> the task fails and the application is
+        released, never left `applying` (which would block every later run)."""
+        from app.services.job_tasks import auto_apply_worker
+
+        prepared_application.status = "applying"
+        db.commit()
+
+        class _H:
+            def set_total(self, n): pass
+            def progress(self, *a, **k): pass
+
+        with patch("agents.auto_apply_agent.AutoApplyAgent.run_automation",
+                   AsyncMock(side_effect=RuntimeError("Browser crashed unexpectedly"))):
+            with pytest.raises(RuntimeError):
+                await auto_apply_worker(_H(), db, prepared_application.user_id,
+                                        prepared_application.id)
+        db.refresh(prepared_application)
+        assert prepared_application.status == "requires_intervention"
 
     def test_tc_auto_06_apply_nonexistent_application_404(self, client):
         """TC-AUTO-06 Apply on missing application → 404."""
         res = client.post("/applications/99999/apply")
         assert res.status_code == 404
 
-    def test_tc_auto_07_intervention_required_stores_data(
-        self, client, db, prepared_application
+    async def test_tc_auto_07_intervention_result_reaches_the_task(
+        self, db, prepared_application
     ):
-        """TC-AUTO-07 Apply returns intervention_required → data stored on application."""
-        intervention_data = {
-            "status": "intervention_required",
-            "message": "Unable to answer: 'Do you have a PhD?'",
-            "intervention_field": "education_level",
-        }
-        with patch("app.main.AutoApplyAgent") as MockAgent:
-            mock_instance = MagicMock()
-            mock_instance.run_automation = AsyncMock(return_value=intervention_data)
-            MockAgent.return_value = mock_instance
-            res = client.post(f"/applications/{prepared_application.id}/apply")
-        # Intervention is a user-facing result, not a server error
-        assert res.status_code == 200
-        data = res.json()
-        assert data["status"] == "intervention_required"
+        """TC-AUTO-07 An intervention is a user-facing outcome, not a failure:
+        the worker completes and reports it."""
+        from app.services.job_tasks import auto_apply_worker
+
+        class _H:
+            def set_total(self, n): pass
+            def progress(self, *a, **k): pass
+
+        with patch("agents.auto_apply_agent.AutoApplyAgent.run_automation",
+                   AsyncMock(return_value={"status": "intervention",
+                                           "message": "Unable to answer: 'Do you have a PhD?'"})):
+            out = await auto_apply_worker(_H(), db, prepared_application.user_id,
+                                          prepared_application.id)
+        assert out["status"] == "intervention"
+        assert "PhD" in out["message"]
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1137,34 +1152,73 @@ class TestLLMBridge:
         result = _parse_json("I cannot provide a JSON response for this.")
         assert "error" in result
 
-    def test_tc_llm_05_gemini_model_list_no_deprecated_names(self):
-        """TC-LLM-05 No deprecated gemini-2.0-flash-lite in the model registry."""
-        from agents.core.llm_bridge import _GEMINI_MODELS
-        all_models = [m for tier_list in _GEMINI_MODELS.values() for m in tier_list]
-        assert "gemini-2.0-flash-lite" not in all_models, \
+    def test_tc_llm_05_gemini_vision_list_has_no_deprecated_names(self):
+        """
+        TC-LLM-05 No deprecated model names in the Gemini vision registry.
+
+        Updated 2026-08-19: Gemini is now vision-only, so the registry is a
+        single flat list rather than per-tier. Text routes to DeepSeek.
+        """
+        from agents.core.llm_bridge import _GEMINI_VISION_MODELS
+        assert "gemini-2.0-flash-lite" not in _GEMINI_VISION_MODELS, \
             "gemini-2.0-flash-lite is deprecated (shuts down June 1 2026)"
-        assert "gemini-2.5-flash-lite" not in all_models, \
+        assert "gemini-2.5-flash-lite" not in _GEMINI_VISION_MODELS, \
             "gemini-2.5-flash-lite does not exist; use gemini-3.1-flash-lite"
 
-    def test_tc_llm_06_gemini_model_list_primary_is_35_flash(self):
-        """TC-LLM-06 MICRO and VISION primary model is gemini-3.5-flash (latest GA)."""
-        from agents.core.llm_bridge import _GEMINI_MODELS, LLMTier
-        assert _GEMINI_MODELS[LLMTier.MICRO][0] == "gemini-3.5-flash"
-        assert _GEMINI_MODELS[LLMTier.VISION][0] == "gemini-3.5-flash"
+    def test_tc_llm_06_gemini_vision_primary_is_35_flash(self):
+        """TC-LLM-06 The preferred vision model is gemini-3.5-flash (latest GA)."""
+        from agents.core.llm_bridge import _GEMINI_VISION_MODELS
+        assert _GEMINI_VISION_MODELS[0] == "gemini-3.5-flash"
+
+    def test_tc_llm_06b_gemini_is_not_offered_for_text(self):
+        """
+        Gemini must not be reachable for text work — that is DeepSeek's job, and
+        routing text to a vision-capable model is the cost mistake the provider
+        policy exists to prevent.
+        """
+        import agents.core.llm_bridge as bridge_mod
+        assert not hasattr(bridge_mod, "_GEMINI_MODELS"), \
+            "the per-tier Gemini text registry must be gone"
+        assert not hasattr(bridge_mod, "_CLAUDE_MODELS"), \
+            "Claude support was removed; a dormant paid code path is a liability"
 
     def test_tc_llm_07_bridge_not_available_without_api_key(self):
-        """TC-LLM-07 LLMBridge.is_available() is False when no API key provided."""
+        """TC-LLM-07 is_available() is False when the DeepSeek key is absent."""
         from agents.core.llm_bridge import LLMBridge
-        bridge = LLMBridge(provider="gemini", gemini_api_key=None)
+        bridge = LLMBridge(deepseek_api_key=None, gemini_api_key=None)
         assert bridge.is_available() is False
+        assert bridge.vision_available() is False
 
     @pytest.mark.asyncio
     async def test_tc_llm_08_text_call_returns_error_when_not_available(self):
-        """TC-LLM-08 text() call when not configured returns error dict."""
+        """TC-LLM-08 text() when unconfigured returns an error dict, not a raise."""
         from agents.core.llm_bridge import LLMBridge, LLMTier
-        bridge = LLMBridge(provider="gemini", gemini_api_key=None)
+        bridge = LLMBridge(deepseek_api_key=None, gemini_api_key=None)
         result = await bridge.text("Give me JSON", LLMTier.MICRO)
         assert "error" in result
+
+    @pytest.mark.asyncio
+    async def test_tc_llm_09_text_is_refused_when_the_daily_cap_is_reached(self):
+        """
+        The budget guard sits in front of the provider call, so an exhausted
+        allowance never reaches the network. Refusal is explicit
+        (`llm_refused`) rather than an empty result.
+        """
+        from unittest.mock import patch
+        from agents.core.llm_bridge import LLMBridge, LLMTier
+        from app.services.llm_budget import BudgetDecision
+
+        bridge = LLMBridge(deepseek_api_key="test-key", gemini_api_key=None)
+        refusal = BudgetDecision(False, "Daily deepseek limit of 200 calls reached.",
+                                 "deepseek", 200)
+
+        with patch("agents.core.llm_bridge.check_and_reserve", return_value=refusal), \
+             patch("agents.core.llm_bridge.requests.post") as post:
+            result = await bridge.text("anything", LLMTier.MICRO)
+            assert post.call_count == 0, "a refused call must never hit the network"
+
+        assert result.get("llm_refused") is True
+        assert "limit" in result["error"].lower()
 
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -1346,12 +1400,21 @@ class TestApplyOrchestratorEngine:
 # Helpers
 # ─────────────────────────────────────────────────────────────────────────────
 
-def _fake_playwright():
-    """Minimal Playwright mock so fetch_jobs doesn't open a real browser."""
+def _fake_playwright(auth_state="authenticated"):
+    """
+    Minimal Playwright mock so fetch_jobs doesn't open a real browser.
+
+    `page.evaluate` returns `auth_state` because fetch_jobs now verifies the
+    session by loading the feed and inspecting the DOM before scraping —
+    LinkedIn silently serves the logged-out page when it rejects a session, and
+    freshness can no longer be inferred from cookie age. Pass "public" to
+    simulate a rejected session.
+    """
     pw = MagicMock()
     browser = AsyncMock()
     ctx = AsyncMock()
     page = AsyncMock()
+    page.evaluate = AsyncMock(return_value=auth_state)
     ctx.new_page = AsyncMock(return_value=page)
     browser.new_context = AsyncMock(return_value=ctx)
     pw.chromium.launch = AsyncMock(return_value=browser)

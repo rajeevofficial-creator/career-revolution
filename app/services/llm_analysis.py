@@ -34,25 +34,14 @@ class LLMAnalysisService:
 
     def __init__(self):
         self.api_key = settings.gemini_api_key
-        self.model = None
 
-        # Keep a direct Gemini model for multimodal file analysis (PDF/image bytes)
-        # which uses the SDK's native format rather than base64 encoding.
-        if self.api_key and getattr(settings, "llm_provider", "gemini") == "gemini":
-            try:
-                import google.generativeai as genai
-                genai.configure(api_key=self.api_key)
-                for model_name in ["gemini-3.5-flash", "gemini-2.5-flash", "gemini-2.5-pro"]:
-                    try:
-                        self.model = genai.GenerativeModel(model_name)
-                        break
-                    except Exception:
-                        continue
-            except ImportError:
-                pass
-
-        if not self.model:
-            logger.warning("LLMAnalysisService: no direct Gemini model — file analysis will use bridge.")
+        # This class holds NO model handle of its own. It used to build a
+        # `genai.GenerativeModel` here and call `generate_content()` directly for
+        # file analysis, page validation, and as a fallback whenever the bridge
+        # returned an error — three paths that spent real money without passing
+        # the budget guard, and the fallback also sent *text* to the vision-only
+        # provider. Every model call now goes through `_get_bridge()`, which is
+        # the only place a provider is reachable (CLAUDE.md invariant 12).
 
         self.json_schema = """
         {
@@ -61,42 +50,63 @@ class LLMAnalysisService:
                 "email": "string or null",
                 "phone": "string or null",
                 "location": "string or null",
-                "summary": "a professional summary of the candidate (max 3 sentences)",
+                "desired_job_title": "target or current headline role title (e.g. CIO | Head of IT & AI Transformation) or null",
+                "summary": "a professional executive summary of the candidate (3-4 sentences)",
                 "linkedin_url": "string or null",
                 "sector": "the broad sector the user works in (e.g., Technology, Healthcare, Finance) or null",
-                "industry": "the specific industry the user works in (e.g., Software, Pharmaceuticals, Banking) or null"
+                "industry": "the specific industry the user works in (e.g., Enterprise IT, Software, Pharmaceuticals, Banking) or null"
             },
-            "skills": ["list of technical and soft skills"],
+            "competency_matrix": [
+                {
+                    "pillar": "Executive IT Leadership & Governance | Enterprise Platforms & Operations | Emerging Tech & AI Architecture",
+                    "items": ["list of 3-6 Level-2 systemic capabilities/competencies proven in the CV (e.g. Target Operating Model (TOM), IT Financial Governance (Capex/Opex/TCO), Autonomous Multi-Agent Systems)"]
+                }
+            ],
+            "skills": ["list of specific Level-3 atomic tools, platforms, languages, and governance frameworks (e.g. LangGraph, RAG, ServiceNow ITSM, SAP S/4HANA, ISO 27001, NIS2, DORA, Python)"],
             "experience": [
                 {
                     "title": "specific project role or job title",
                     "company": "client name or employer name",
-                    "start_date": "YYYY or YYYY-MM or null",
-                    "end_date": "YYYY or YYYY-MM or 'Present' or null",
-                    "description": "short description of responsibilities and achievements"
+                    "location": "city/country or null",
+                    "start_date": "YYYY-MM or YYYY or null",
+                    "end_date": "YYYY-MM or YYYY or 'Present' or null",
+                    "is_current": true,
+                    "description": "1-2 sentence overview of role scope, mandate, team size, or budget",
+                    "achievements": ["bullet 1 with concrete business outcome/metric", "bullet 2 with technical/strategic achievement"]
                 }
             ],
             "education": [
                 {
-                    "institution": "university/school name",
-                    "degree": "degree name",
+                    "institution": "university/school name (academic institutions ONLY, not certifications)",
+                    "degree": "academic degree name (e.g. MBA, M.Sc., B.Tech.)",
                     "start_date": "YYYY or null",
                     "end_date": "YYYY or null"
                 }
             ],
             "certifications": [
                 {
-                    "name": "certification name",
-                    "issuer": "issuing organization",
-                    "date": "YYYY-MM or null"
+                    "name": "professional certification name (e.g. ITIL v4, SAFe 6.0, PRINCE2, PMP, TOGAF, CGEIT)",
+                    "issuer": "issuing organization or null",
+                    "date": "YYYY-MM or YYYY or null"
                 }
             ]
         }
         """
 
     def is_available(self) -> bool:
-        """Check if the LLM service is configured and available."""
-        return self.model is not None or _get_bridge().is_available()
+        """
+        True when the bridge can serve at least one modality.
+
+        Text and vision have separate providers and separate keys, so either can
+        be available without the other. Callers that specifically need vision
+        should check `vision_available()`.
+        """
+        bridge = _get_bridge()
+        return bridge.is_available() or bridge.vision_available()
+
+    def vision_available(self) -> bool:
+        """True when Gemini is configured — the only provider that sees images."""
+        return _get_bridge().vision_available()
 
     async def analyze_text(self, text: str, document_context: str = "CV/Resume") -> Dict[str, Any]:
         """Analyze document text using Gemini and extract structured data."""
@@ -104,12 +114,13 @@ class LLMAnalysisService:
             return {"error": "LLM service not configured"}
 
         prompt = f"""
-        Analyze the following text from a {document_context} and extract career-related information.
+        Analyze the following text from a {document_context} and extract career-related information aligned with the global 3-Tier Talent Ontology (ESCO / Lightcast):
         IMPORTANT:
-        - Look carefully for contact information (Email, Phone, Location, LinkedIn) which may be at the very top or bottom of the text.
-        - For Experiences: Distinguish between the 'Company' (the employer or client) and the 'Title' (your specific role).
-        - For Education: Extract institution, degree, and specific graduation years or months.
-        - For Dates: Look for year ranges like '2023-2024'. If a date is missing, return null. Do NOT make up dates.
+        - Tier 1 & Tier 2 (`competency_matrix`): Group high-level, outcome-oriented capabilities (e.g. Target Operating Model, IT Financial Governance, Enterprise Risk & Compliance, ServiceNow Transformation, SAP S/4HANA Rollouts, Autonomous Multi-Agent Systems) into the 3 Executive Pillars.
+        - Tier 3 (`skills`): Extract granular, executable tools, technologies, frameworks, and methodologies (e.g. LangGraph, RAG, LLMOps, Python, ServiceNow ITSM, ISO 27001, DORA, NIS2).
+        - For Experiences: Separate the role scope (`description`, 1-2 sentences) from concrete bullet points (`achievements`, array of strings). Set `is_current: true` if `end_date` is Present/Current.
+        - Separate Academic Degrees (`education`) from Professional Certifications (`certifications`). Do NOT put certifications inside `education`.
+        - For Dates: Look for year/month ranges like '2023-2024' or '2024-09 - Present'. If a date is missing, return null. Do NOT make up dates.
         
         Return the result ONLY as a valid JSON object with this exact structure:
         {self.json_schema}
@@ -185,23 +196,10 @@ class LLMAnalysisService:
         {self.json_schema}
         """
 
-        try:
-            response = self.model.generate_content([
-                prompt,
-                {
-                    "mime_type": mime_type,
-                    "data": file_bytes
-                }
-            ])
-            return self._parse_json_response(response.text)
-        except Exception as e:
-            # Catch 404 and try gemini-pro (may not support vision in same way, but it's a start)
-            if "404" in str(e) and "gemini-3-flash-preview" in str(self.model.model_name):
-                logger.warning("Gemini 3 Flash Preview 404. Falling back to Gemini 3.5 Flash.")
-                self.model = genai.GenerativeModel('gemini-3.5-flash')
-                return self.analyze_vision(prompt, file_bytes, mime_type)
-            logger.error(f"Error during LLM vision analysis: {e}")
-            return {"error": str(e)}
+        # Through the bridge, so the call is metered and capped. This used to
+        # call `self.model.generate_content()` directly — real Gemini spend that
+        # never reached the budget guard.
+        return await _get_bridge().multimodal(prompt, file_bytes, mime_type)
 
     async def validate_job_page_image(self, screenshot_bytes: bytes, country: str = "Switzerland") -> Dict[str, Any]:
         """
@@ -239,25 +237,29 @@ Return ONLY a valid JSON object:
     "notes": "1-2 sentence explanation of what the page shows"
 }}
 """
+        # Through the bridge — metered and capped. Safety-filter and truncation
+        # handling now lives in `multimodal()`, which reports them as an error
+        # rather than raising on `.text`.
         try:
-            response = self.model.generate_content([
-                prompt,
-                {"mime_type": "image/png", "data": screenshot_bytes}
-            ])
-            # Check for non-standard finish reasons (safety filters, etc.)
-            candidate = response.candidates[0] if response.candidates else None
-            if candidate and hasattr(candidate, "finish_reason") and candidate.finish_reason not in (0, 1):
-                notes = f"Gemini non-standard finish_reason={candidate.finish_reason}"
-                logger.warning(f"validate_job_page_image: {notes} for response")
-                return {"shows_job_listings": None, "country_specific": False, "confidence": "low",
-                        "notes": notes, "job_count_estimate": None, "api_error": notes}
+            result = await _get_bridge().multimodal(
+                prompt, screenshot_bytes, "image/png"
+            )
 
-            result = self._parse_json_response(response.text)
             if isinstance(result, dict) and "shows_job_listings" in result:
                 return result
-            # Parse failed — inconclusive, not a hard failure
-            return {"shows_job_listings": None, "country_specific": False, "confidence": "low",
-                    "notes": "Could not parse LLM response", "job_count_estimate": None}
+
+            # No verdict — inconclusive, never a hard "this is not a job board".
+            # A source wrongly judged invalid is removed from the registry and
+            # its whole catalogue stops being crawled, so the safe direction
+            # here is "we do not know".
+            notes = (
+                result.get("error") if isinstance(result, dict) and result.get("error")
+                else "Could not parse LLM response"
+            )
+            return {"shows_job_listings": None, "country_specific": False,
+                    "confidence": "low", "notes": notes,
+                    "job_count_estimate": None,
+                    "api_error": notes if "error" in (result or {}) else None}
         except Exception as e:
             logger.error(f"Visual job page validation failed: {e}")
             return {"error": str(e), "shows_job_listings": None}
@@ -344,18 +346,23 @@ Return ONLY valid JSON:
             return {"action": "INTERVENTION", "reason": result["error"]}
         return result
 
-    async def _get_gemini_response(self, prompt: str) -> Dict[str, Any]:
-        """Route a text prompt through the LLMBridge (provider-agnostic)."""
+    async def _get_text_response(self, prompt: str) -> Dict[str, Any]:
+        """
+        Route a text prompt through the bridge, which means DeepSeek.
+
+        There is deliberately NO fallback to Gemini. The previous version
+        retried against a direct Gemini text model whenever the bridge returned
+        any error — which defeated both provider policies at once: it sent text
+        to the vision-only provider (§0.6), and because a budget refusal *is* an
+        error, a call refused by the daily cap or the loop guard would spend
+        money anyway (§0.7). A refusal must stay refused.
+        """
         from agents.core.llm_bridge import LLMTier
-        result = await _get_bridge().text(prompt, LLMTier.MICRO)
-        if "error" in result and self.model:
-            # Bridge failed but we have a direct Gemini model — try directly
-            try:
-                response = self.model.generate_content(prompt)
-                return self._parse_json_response(response.text)
-            except Exception as e:
-                logger.error(f"Direct Gemini fallback failed: {e}")
-        return result
+        return await _get_bridge().text(prompt, LLMTier.MICRO)
+
+    # Retained so existing call sites keep working; the name was misleading
+    # once text stopped going to Gemini.
+    _get_gemini_response = _get_text_response
 
     def _parse_json_response(self, response_text: str) -> Dict[str, Any]:
         """Parse JSON from Gemini response text."""

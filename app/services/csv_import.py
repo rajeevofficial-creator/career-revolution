@@ -51,14 +51,14 @@ class CSVImportService:
                     if country.lower() != country_filter:
                         continue
 
-                    name = row.get('description', row.get('name', '')).strip()
-                    if not name:
+                    # Prioritise 'name' or 'company_name' over long description paragraphs
+                    raw_name = row.get('name', row.get('company_name', row.get('description', ''))).strip()
+                    if not raw_name:
                         continue
 
-                    # Truncate long description fields to a clean company name
-                    # (CSV descriptions can be multi-sentence company profiles)
-                    if len(name) > 200:
-                        name = name[:200].split('.')[0].strip()
+                    # Extract clean company name (strip multi-paragraph corporate overviews)
+                    from scripts.clean_and_enrich_job_sources import clean_company_name
+                    name = clean_company_name(raw_name)
 
                     industry = row.get('industry', '').strip()
                     sector = row.get('sector', '').strip()

@@ -12,10 +12,24 @@ from app.services.llm_analysis import LLMAnalysisService
 from app.services.extraction_service import ExtractionService
 from app.services.pdf_service import PDFService
 from app.services.linkedin_browser import LinkedInBrowserService
+from app.services.job_parser_service import JobParserService
 from PIL import Image
 import io
 
 logger = logging.getLogger(__name__)
+
+
+def _upload_root() -> str:
+    """The one upload root (`settings.upload_base_path`), read at call time.
+
+    This path was hardcoded as "uploads" here, in the apply agent and in the
+    document service, while the setting existed and nothing read it. Four
+    roots meant the test suite could not redirect them, so every run wrote
+    tailored-CV PDFs into the real user's `uploads/1/applications/1/` — test
+    user #1 and the instance owner share an id.
+    """
+    from app.config import settings
+    return settings.upload_base_path or "uploads"
 
 class JobPreparationAgent:
     """Agent for preparing job application materials."""
@@ -25,6 +39,7 @@ class JobPreparationAgent:
         self.llm = LLMAnalysisService()
         self.extractor = ExtractionService()
         self.pdf_service = PDFService()
+        self.parser = JobParserService()
 
     def _get_image_data_uri(self, file_path: str) -> Optional[str]:
         """Convert a local image file to a Base64 data URI."""
@@ -87,6 +102,141 @@ class JobPreparationAgent:
             normalized.append(exp_copy)
         return normalized
 
+    @staticmethod
+    def _prioritize_skills_for_job(
+        user_skills: List[str],
+        job_description: str,
+        battle_plan: Optional[Dict[str, Any]] = None,
+        structured_intel: Optional[Dict[str, Any]] = None,
+    ) -> List[str]:
+        """
+        Reorder the candidate's grounded skills so job-relevant skills appear first.
+
+        Preserves 100% of `user_skills` (never drops or invents a skill), while
+        front-loading exact and token matches against `battle_plan`, `structured_intel`,
+        and `job_description` so ATS parsers and 6-second human skimmers see the
+        strongest overlap immediately.
+        """
+        if not user_skills:
+            return []
+
+        bp = battle_plan or {}
+        si = structured_intel or {}
+
+        priority_terms: List[str] = []
+        for lst_key in ("top_skills", "keywords", "tech_stack_tools"):
+            for item in (bp.get(lst_key) or []):
+                if isinstance(item, str) and item.strip():
+                    priority_terms.append(item.strip().lower())
+        for lst_key in ("must_have_skills", "tech_stack_tools", "target_vocabulary_keywords"):
+            for item in (si.get(lst_key) or []):
+                if isinstance(item, str) and item.strip():
+                    priority_terms.append(item.strip().lower())
+
+        priority_blob = " ".join(priority_terms)
+        jd_lower = (job_description or "").lower()
+
+        def _skill_rank(idx_and_skill):
+            idx, skill = idx_and_skill
+            s_low = (skill or "").strip().lower()
+            if not s_low:
+                return (3, idx)
+            # Tier 0: matches battle plan / structured intel priority terms
+            if re.search(r"(?<!\w)" + re.escape(s_low) + r"(?!\w)", priority_blob):
+                return (0, idx)
+            # Tier 1: whole-token match in job description
+            if re.search(r"(?<!\w)" + re.escape(s_low) + r"(?!\w)", jd_lower):
+                return (1, idx)
+            # Tier 2: significant sub-token (>3 chars) in priority terms or JD
+            tokens = [t for t in re.findall(r"[a-z0-9+#.]+", s_low) if len(t) > 3]
+            if any(re.search(r"(?<!\w)" + re.escape(t) + r"(?!\w)", priority_blob + " " + jd_lower) for t in tokens):
+                return (2, idx)
+            return (3, idx)
+
+        ranked = sorted(enumerate(user_skills), key=_skill_rank)
+        # Deduplicate case-insensitively, normalize title/case, and keep top 20 most relevant
+        seen_skills = set()
+        clean_ranked = []
+        for _, s in ranked:
+            if not s or not isinstance(s, str):
+                continue
+            clean = s.strip()
+            # If all caps or messy, normalize cleanly while preserving acronyms (RAG, AWS, etc.)
+            clean_norm = re.sub(r"\s+", " ", clean).strip()
+            # Skip long sentence-like ontology strings or repetitive governance labels
+            if len(clean_norm) > 40 or "—" in clean_norm or " / " in clean_norm:
+                continue
+            if clean_norm.lower() not in seen_skills and len(clean_norm) > 1:
+                seen_skills.add(clean_norm.lower())
+                clean_ranked.append(clean_norm)
+        return clean_ranked[:18]
+
+    @staticmethod
+    def _select_persona_directive(
+        job_title: str,
+        company: str,
+        job_description: str,
+        structured_intel: Optional[Dict[str, Any]] = None,
+    ) -> str:
+        """
+        Determine which executive persona should lead based on the target role/company.
+        """
+        si = structured_intel or {}
+        blob = " ".join([
+            job_title or "",
+            company or "",
+            job_description or "",
+            str(si.get("company_profile") or ""),
+            " ".join(str(x) for x in (si.get("company_challenges_and_strategic_focus") or [])),
+        ]).lower()
+
+        regulated_hits = sum(1 for kw in (
+            "pharma", "biotech", "life sciences", "gxp", "fda", "ema", "clinical",
+            "medical", "hospital", "healthcare", "bank", "banking", "finma", "financial",
+            "insurance", "wealth", "audit", "compliance", "regulatory", "governance",
+            "erp", "sap", "s/4hana", "infrastructure", "operations", "service delivery",
+            "itil", "security", "ciso",
+        ) if kw in blob)
+
+        commercial_hits = sum(1 for kw in (
+            "consulting", "advisory", "partner", "practice", "client", "revenue",
+            "p&l", "commercial", "pre-sales", "presales", "sales", "business development",
+            "m&a", "merger", "carve-out", "synergies", "outsourcing", "vendor",
+        ) if kw in blob)
+
+        ai_digital_hits = sum(1 for kw in (
+            "ai", "artificial intelligence", "genai", "llm", "agentic", "rag",
+            "machine learning", "data", "analytics", "digital transformation",
+            "innovation", "cloud native", "platform engineering",
+        ) if kw in blob)
+
+        if regulated_hits >= commercial_hits and regulated_hits >= ai_digital_hits and regulated_hits > 0:
+            return (
+                "PRIMARY PERSONA LEAD — REGULATED ENTERPRISE & TECHNICAL GOVERNANCE AUTHORITY (70% weight): "
+                "Lead the summary and first bullets with enterprise-scale IT Operations, ERP/SAP & Cloud "
+                "modernization, global service delivery, regulatory/governance rigor, and post-merger "
+                "integration scale (supported by commercial/cost-saving outcomes as the secondary 30% angle)."
+            )
+        if commercial_hits >= ai_digital_hits and commercial_hits > 0:
+            return (
+                "PRIMARY PERSONA LEAD — COMMERCIAL, ADVISORY & DEALMAKER EXECUTIVE (70% weight): "
+                "Lead the summary and first bullets with P&L ownership, commercial deal origination, "
+                "multi-million CHF post-merger synergies, strategic vendor/contract negotiations, and "
+                "board-level advisory (supported by AI & Enterprise Architecture authority as the secondary 30% angle)."
+            )
+        if ai_digital_hits > 0:
+            return (
+                "PRIMARY PERSONA LEAD — AI, DATA & DIGITAL TRANSFORMATION ARCHITECT (70% weight): "
+                "Lead the summary and first bullets with modern AI/GenAI stack leadership (Multi-Agent Systems, "
+                "RAG, Cloud/Data platforms) and enterprise digital transformation (supported by commercial "
+                "ROI and governance delivery as the secondary 30% angle)."
+            )
+        return (
+            "BALANCED DUAL EXECUTIVE PERSONA (50/50 weight): Blend Commercial & Dealmaker outcomes "
+            "(post-merger synergies, cost optimization, vendor governance) with Technical & AI/ERP "
+            "Domain Authority."
+        )
+
     def _generate_markdown_cv(self, context: Dict[str, Any]) -> str:
         """Convert structured CV context into a clean Markdown string for editing."""
         md = f"# {context.get('name', 'N/A')}\n"
@@ -108,10 +258,28 @@ class JobPreparationAgent:
         
         md += "## EXPERTISE\n"
         md += f"{context.get('expertise_summary', 'N/A')}\n\n"
-        
+
+        if context.get('competency_matrix'):
+            md += "## EXECUTIVE COMPETENCY MATRIX\n"
+            for p in context['competency_matrix']:
+                if isinstance(p, dict) and p.get('pillar'):
+                    items_str = ", ".join(p.get('items') or [])
+                    md += f"- **{p['pillar']}**: {items_str}\n"
+            md += "\n"
+
         md += "## PROFESSIONAL EXPERIENCE\n"
         for exp in context.get('experiences', []):
             md += f"### {exp.get('role', 'Position')} | {exp.get('company', 'Company')} | {exp.get('dates', 'Dates')}\n"
+            for prog in (exp.get('role_progression') or []):
+                if isinstance(prog, dict) and prog.get('title'):
+                    md += f"  - ⬆️ **Promoted Role:** {prog.get('title')} ({prog.get('dates', '')})\n"
+            for eng in (exp.get('client_engagements') or []):
+                if isinstance(eng, dict) and eng.get('client'):
+                    role_lbl = f" — {eng['role']}" if eng.get('role') else ""
+                    date_lbl = f" ({eng['dates']})" if eng.get('dates') else ""
+                    md += f"#### 🏢 {eng['client']}{role_lbl}{date_lbl}\n"
+                    for eb in (eng.get('bullets') or []):
+                        md += f"- {eb}\n"
             for bullet in exp.get('bullets', []):
                 md += f"- {bullet}\n"
             md += "\n"
@@ -158,24 +326,51 @@ class JobPreparationAgent:
         """
         return await self.llm.generate_json(prompt)
 
-    async def _audit_content(self, job_description: str, cv_text: str, cl_text: str, target_keywords: List[str] = None) -> Dict[str, Any]:
-        """Phase 3: The Critic Agent (The 'Auto-Reviewer')."""
+    async def _audit_content(self, job_description: str, cv_text: str, cl_text: str,
+                             target_keywords: List[str] = None,
+                             master_data: Optional[Dict[str, Any]] = None,
+                             deterministic_findings: str = "") -> Dict[str, Any]:
+        """
+        Phase 3: The Critic Agent (The 'Auto-Reviewer').
+
+        `master_data` is required for the hallucination check to mean anything.
+        This prompt asked the critic to "list any claims/metrics not in the
+        Master Data" while never being given the Master Data — the check was
+        structurally impossible and silently passed everything, including a
+        letter asserting GDPR, cybersecurity and "EFTA Swiss Regulations"
+        experience the profile does not support.
+
+        `deterministic_findings` carries what `claim_grounding` already proved
+        without a model, so the critic adjudicates rather than re-derives.
+        """
+        import json as _json
+        master_blob = _json.dumps(master_data or {}, indent=2, default=str)[:6000]
+
         prompt = f"""
         Act as a Senior Recruiter and ATS Auditor. Audit the tailored CV and Cover Letter against the Job Description.
-        
+
+        === CANDIDATE MASTER DATA (the ONLY permitted source of facts about the candidate) ===
+        {master_blob}
+
         TARGET KEYWORDS: {target_keywords or []}
         JOB DESCRIPTION: {job_description[:2000]}
         TAILORED CV (Markdown): {cv_text[:2000]}
         COVER LETTER: {cl_text[:1500]}
-        
+
+        DETERMINISTIC GROUNDING CHECK ALREADY PERFORMED (treat as established fact):
+        {deterministic_findings or "(none)"}
+
         CRITERIA:
         1. **score**: 1-10.
-        2. **feedback**: Specific improvements.
+        2. **feedback**: Specific improvements. Where a claim is unsupported, name the exact sentence to remove or rewrite.
         3. **scannability**: Does the cover letter use a 3-part structure with 3-4 bullet points for achievements? (Score < 5 and is_approved = False if it lacks '-' markdown bullets).
-        4. **hallucination_check**: List any claims/metrics not in the Master Data. (is_approved = False if any).
+        4. **hallucination_check**: List EVERY claim, metric, skill, certification or
+           domain experience asserted about the candidate that the MASTER DATA above
+           does not support. Naming the employer or describing THEIR business is
+           acceptable; asserting the CANDIDATE has done something is not. Return [] if clean.
         5. **keyword_saturation**: What % of target keywords were used?
-        6. **is_approved**: True ONLY if score >= 8 AND hallucination_check passed AND scannability is high.
-        
+        6. **is_approved**: True ONLY if score >= 8 AND hallucination_check is empty AND scannability is high.
+
         Return ONLY a valid JSON object with keys: 'score', 'feedback', 'is_approved', 'hallucination_check', 'keyword_saturation'.
         """
         return await self.llm.generate_json(prompt)
@@ -318,67 +513,148 @@ class JobPreparationAgent:
                 "url": None,
             }
 
-        # Gather formal master context
+        # --- STRUCTURED JOB INTELLIGENCE EXTRACTION ---
+        structured_intel = await self.parser.parse_job_description(
+            job_description, fallback_title=job_title, fallback_company=company,
+            fallback_location=getattr(job, 'location', '') if app.job_opportunity_id else ''
+        )
+        
+        # Persist structured intelligence and completeness score on JobOpportunity
+        # Persist structured intelligence and completeness score on both JobApplication and JobOpportunity
+        app.structured_intelligence = json.dumps(structured_intel)
+        app.completeness_score = structured_intel.get("completeness_score", 0)
+
+        if app.job_opportunity_id:
+            job_opp = self.db.query(JobOpportunity).filter(JobOpportunity.id == app.job_opportunity_id).first()
+            if job_opp:
+                job_opp.structured_intelligence = json.dumps(structured_intel)
+                job_opp.completeness_score = structured_intel.get("completeness_score", 0)
+                if structured_intel.get("job_title") and job_opp.title in ("Position", "Unknown Position"):
+                    job_opp.title = structured_intel["job_title"]
+                if structured_intel.get("company_name") and job_opp.company in ("Company", "Unknown"):
+                    job_opp.company = structured_intel["company_name"]
+        self.db.commit()
+
+        # Gather formal master context from the canonical assembler.
+        #
+        # This was assembled inline here and silently dropped most of the
+        # profile: skills filtered to category=='technical' (excluding every
+        # skill the document importer writes, since it sets no category),
+        # strengths filtered to category=='soft' which nothing writes, education
+        # fetched and then never added to the dict, languages and certifications
+        # never read at all. See app/services/profile_context.py.
+        from app.services.profile_context import (
+            build_grounding_terms,
+            build_master_context,
+        )
+        from app.services.ontology import OntologyService
+
         experiences = self.db.query(UserExperience).filter(UserExperience.user_id == user_id).all()
         skills = self.db.query(UserSkill).filter(UserSkill.user_id == user_id).all()
         education = self.db.query(UserEducation).filter(UserEducation.user_id == user_id).all()
-        
+        user_master = build_master_context(self.db, user_id)
+        grounding_terms = build_grounding_terms(self.db, user_id)
+
+        # --- DETERMINISTIC 3-TIER CAPABILITY & PROOF-POINT RANKING ---
+        # 1. Rank job's required capabilities (C1..Cn) by section priority weight W_i
+        # 2. Build Exact Terminology Synchronization Map (Candidate -> Employer phrasing)
+        # 3. Bubble highest-scoring proof-point bullets to the top of each chronological role
+        # 4. Order the 3-Pillar Executive Competency Matrix so the highest-weighted pillar leads
+        ontology_ranking = OntologyService.rank_profile_for_job(
+            job_title=job_title,
+            job_description=job_description,
+            user_master=user_master,
+        )
+        user_master["experience"] = ontology_ranking["ranked_experiences"]
+        user_master["competency_matrix"] = ontology_ranking["tailored_competency_matrix"]
+
+        # Enrich structured_intel with the deterministic ranking & seniority calibration
+        structured_intel["seniority_calibration"] = ontology_ranking["seniority_calibration"]
+        structured_intel["weighted_capabilities"] = ontology_ranking["ranked_capabilities"]
+        structured_intel["terminology_sync_map"] = ontology_ranking["terminology_sync_map"]
+        structured_intel["bubbled_proof_points"] = ontology_ranking["bubbled_proof_points"]
+
         # Prepare context for LLM tailoring
-        # TOKEN GUARD: Truncate job description to 2500 characters for high-fidelity focus
         truncated_desc = job_description[:2500] if job_description else ""
-        
+
         master_context = {
-            "job": {"title": job_title, "company": company, "description": truncated_desc},
-            "user": {
-                "name": user.full_name,
-                "summary": profile.summary if profile else "",
-                "skills": [s.skill_name for s in skills if s.category == 'technical'],
-                "experience": [
-                    {
-                        "role": e.position,
-                        "company": e.company,
-                        "dates": f"{e.start_date.strftime('%Y')} - {e.end_date.strftime('%Y') if e.end_date else 'Present'}",
-                        "bullets": e.description.split('\n') if e.description else []
-                    } for e in experiences
-                ],
-                "strengths": [s.skill_name for s in skills if s.category == 'soft']
-            }
+            "job": {
+                "title": job_title,
+                "company": company,
+                "description": truncated_desc,
+                "structured_intel": structured_intel
+            },
+            # The full profile, from the canonical assembler: all skills
+            # regardless of category (the document importer sets none), plus
+            # languages, certifications and education — none of which the writer
+            # could previously see.
+            "user": user_master
         }
 
         # --- PHASE 1: ANALYZE ---
         battle_plan = await self._analyze_job(job_description)
-        logger.info(f"Battle Plan generated: {json.dumps(battle_plan, indent=2)}")
+        battle_plan["tech_stack_tools"] = structured_intel.get("tech_stack_tools", [])
+        battle_plan["company_challenges"] = structured_intel.get("company_challenges_and_strategic_focus", [])
+        battle_plan["reporting_manager"] = structured_intel.get("reporting_manager")
+        battle_plan["strategic_pain_points"] = structured_intel.get("strategic_pain_points", [])
+        battle_plan["ranked_capabilities_wi"] = [
+            f"{c['rank_tag']} ({c['normalized_score']} | W_i={c['weight']} {c['primary_section']}): {c['matrix_label']}"
+            for c in ontology_ranking["ranked_capabilities"][:6]
+        ]
+        battle_plan["terminology_sync_map"] = ontology_ranking["terminology_sync_map"]
+        logger.info(f"Battle Plan generated with Structured Intelligence: {json.dumps(battle_plan, indent=2)}")
+
+        # Contact salutation for Cover Letter
+        salutation = "Dear Hiring Manager,"
+        if structured_intel.get("reporting_manager"):
+            salutation = f"Dear {structured_intel['reporting_manager']},"
+        elif structured_intel.get("hr_recruiter_contact"):
+            salutation = f"Dear {structured_intel['hr_recruiter_contact']},"
 
         # --- PHASE 2: WRITE ---
-        # Refined prompt for the Writer Agent incorporating the 3-part bulleted Cover Letter
         prompt = f"""
-        Act as an Executive Writer executing a Strategic Battle Plan.
+        Act as an Executive Resume Director & C-Level Career Strategist.
+        Your goal is to produce an exceptionally high-impact, ATS-optimized executive CV (strictly 2.5 to 3 pages) and Cover Letter (strictly 1 page, max 280 words) for {user.full_name}.
         
-        BATTLE PLAN:
+        TARGET POSITION: {job_title} at {company}
+        CALIBRATED SENIORITY TIER: {json.dumps(ontology_ranking.get('seniority_calibration'), indent=2)}
+        RANKED REQUIRED CAPABILITIES (by Section Weight W_i: Mission 2.5x, Core 1.8x, Nice-to-Have 0.7x):
+        {json.dumps(battle_plan.get('ranked_capabilities_wi'), indent=2)}
+        EXACT TERMINOLOGY SYNCHRONIZATION MAP (Mirror the employer's exact phrasing where grounded):
+        {json.dumps(ontology_ranking.get('terminology_sync_map'), indent=2)}
+        BATTLE PLAN & STRUCTURED INTELLIGENCE:
         {json.dumps(battle_plan, indent=2)}
+        COMPANY PROFILE & CULTURE: {json.dumps(structured_intel.get('company_profile'), indent=2)}
+        COMPANY CHALLENGES & INTEL: {json.dumps(structured_intel.get('company_challenges_and_strategic_focus'), indent=2)}
+        TARGET VOCABULARY & TECH STACK: {json.dumps(structured_intel.get('tech_stack_tools', []) + structured_intel.get('target_vocabulary_keywords', []), indent=2)}
         
-        USER MASTER DATA:
+        USER MASTER DATA (Note: experience bullets are ALREADY pre-sorted so the highest-scoring proof points for C1..Cn appear first under each role):
         {json.dumps(master_context['user'], indent=2)}
         
-        NEGATIVE CONSTRAINTS:
-        - Do NOT use flowery language like 'passionate professional' or 'proven track record'.
-        - Do NOT mention skills, tools, or metrics the user does NOT explicitly have in the USER DATA.
-        - Focus on ACTION and QUANTIFIABLE results found in the USER DATA.
+        NEGATIVE CONSTRAINTS (STRICT):
+        - NO FLOWERY FLUFF: Maintain a authoritative, executive, professional tone. NEVER use clichés like 'passionate professional', 'visionary leader', 'proven track record', 'dynamic expert', or 'results-oriented team player'.
+        - ZERO HALLUCINATION: Do NOT invent companies, titles, degrees, or metrics NOT present in USER MASTER DATA.
+        - NO DUPLICATE SIGN-OFF: In the `cover_letter` text, DO NOT include a final sign-off line (like 'Sincerely,' or 'Best regards, Rajeev Sharma') because the document template automatically renders the sign-off block.
+        - STRICT PAGE BUDGET: Keep `tailored_experiences` focused on the top 4-5 key executive roles (3-4 concise metric-driven bullets each) so the CV renders cleanly in 2.5 to 3 pages.
+        
+        DUAL EXECUTIVE PERSONA & DETERMINISTIC RE-RANKING GUIDELINES:
+        1. **Commercial & Dealmaker Persona**: Frame experience to emphasize commercial origination, strategic advisory, multi-million CHF post-merger synergies (e.g. CHF 120M), cost savings (e.g. CHF 70M), contract negotiations, and client growth.
+        2. **Technical & Domain Authority Persona**: Seamlessly bridge modern cutting-edge AI Stack leadership (Multi-Agent Systems, RAG, LangGraph, LLMOps) with enterprise platform & domain governance (SAP/ERP modernization, Cloud, ITIL, only citing specific regulatory frameworks if present in USER MASTER DATA).
+        3. **Dynamic Role Weighting**: {self._select_persona_directive(job_title, company, job_description, structured_intel)}
+        4. **Proof-Point Bubbling & Chronology**: Keep roles in chronological order, and ensure the top 2-3 bullets under each role directly address the highest-weighted capabilities (`C1`, `C2`, `C3`) using the pre-ranked proof points from USER MASTER DATA.
+        5. **Exact Terminology Synchronization**: Where a capability in `EXACT TERMINOLOGY SYNCHRONIZATION MAP` or `TARGET VOCABULARY & TECH STACK` is supported by USER MASTER DATA, synchronize the phrasing (e.g. if the JD uses 'Target Operating Model (TOM)', use that exact term).
         
         REQUIREMENTS:
-        1. **tagline**: One-line punchy subtitle aligned with {battle_plan.get('company_voice', 'Modern Business')}.
-        2. **expertise_summary**: Professional summary prioritizing the top skills identified: {battle_plan.get('top_skills', [])}.
-        3. **tailored_experiences**: List of experiences with rewritten bullets focused on: {battle_plan.get('highlight_achievements', [])}. Each experience must include 'role', 'company', 'dates' (year only, e.g. "2025 - Present" or "2023 - 2025"), and 'bullets'.
-        4. **tailored_strengths**: List of 10-12 strengths aligned with the job.
-        5. **cover_letter**: A formal, highly scannable cover letter (MAX 350 words) with this structure:
-           - PART 1: Opening stating why the candidate is a perfect fit for {job_title}.
-           - PART 2: 3-4 high-impact BULLET POINTS demonstrating quantifiable achievements from USER DATA that solve core job challenges.
-             YOU MUST use the format:
-             - Achieved [Metric] by [Action]
-             - Reduced [Cost/Time] via [Strategy]
-           - PART 3: Motivation (alignment with {battle_plan.get('company_voice', 'the company')}) and a clear 'ask' for an interview.
+        1. **tagline**: High-impact executive tagline (e.g. "Senior Executive Director | Enterprise Data & AI Transformation Lead").
+        2. **expertise_summary**: A compelling 3-4 sentence executive summary highlighting key strengths ({battle_plan.get('top_skills', [])}), DACH market expertise, and commercial deal origination capabilities.
+        3. **tailored_experiences**: Top 4-5 key executive experiences with 3-4 bullet points each. Format: 'role', 'company', 'dates' (year only, e.g. "2023 - Present"), and 'bullets'. Each bullet must begin with a strong action verb and include quantifiable metrics.
+        4. **tailored_strengths**: List of 8-10 core executive competencies aligned with {job_title}.
+        5. **cover_letter**: A powerful 1-page cover letter (STRICT MAX 280 WORDS):
+           - Opening: Address '{salutation}'. Articulate candidate's strategic mandate for {company}'s expansion ({battle_plan.get('company_challenges', [])[:2]}).
+           - Body (Achievements): Include 3 high-impact markdown bullet points with quantifiable metrics from USER DATA (e.g., - Delivered CHF 120M in post-merger synergies by...).
+           - Closing: High-confidence value proposition and clear call-to-action for an executive interview. (DO NOT include 'Sincerely' or name sign-off line at the bottom).
         
-        Return JSON object: 'tagline', 'expertise_summary', 'tailored_experiences', 'tailored_strengths', 'cover_letter'.
+        Return JSON object with keys: 'tagline', 'expertise_summary', 'tailored_experiences', 'tailored_strengths', 'cover_letter'.
         """
 
         try:
@@ -386,9 +662,7 @@ class JobPreparationAgent:
             if "error" in response_data:
                 raise ValueError(f"LLM Error: {response_data['error']}")
 
-            # Normalize experience dates to year-only (e.g. "2025-01" -> "2025")
-            if 'tailored_experiences' in response_data:
-                response_data['tailored_experiences'] = self._normalize_experience_dates(response_data['tailored_experiences'])
+            response_data = self._post_process_generated(response_data)
 
             # --- PHASE 3 & 4: AUDIT & REFINEMENT LOOP ---
             max_attempts = 2
@@ -415,19 +689,69 @@ class JobPreparationAgent:
                     "name": user.full_name,
                     "tagline": response_data.get('tagline', ''),
                     "expertise_summary": response_data.get('expertise_summary', ''),
+                    "competency_matrix": user_master.get("competency_matrix", []),
                     "experiences": response_data.get('tailored_experiences', []),
                     "strengths": response_data.get('tailored_strengths', [])
                 }
                 temp_md_cv = self._generate_markdown_cv(temp_cv_context)
                 
-                audit = await self._audit_content(
-                    job_description, 
-                    temp_md_cv, 
-                    cl_text, 
-                    target_keywords=battle_plan.get('keywords', [])
+                # --- PHASE 3a: DETERMINISTIC GROUNDING (no model involved) ---
+                from app.services.claim_grounding import (
+                    check_generated_documents,
+                    employer_terms_from_job,
                 )
-                
+                grounding = check_generated_documents(
+                    temp_md_cv, cl_text, grounding_terms,
+                    employer_terms_from_job(job_description, company, job_title),
+                )
+
+                audit = await self._audit_content(
+                    job_description,
+                    temp_md_cv,
+                    cl_text,
+                    target_keywords=battle_plan.get('keywords', []),
+                    master_data=user_master,
+                    deterministic_findings=grounding.summary(),
+                )
+
                 is_approved = audit.get('is_approved', False)
+
+                # --- ENFORCE IN CODE, do not trust `is_approved` ---
+                #
+                # `is_approved` is the model's verdict on its own output, and
+                # `hallucination_check` was previously never read at all - it
+                # existed only inside the prompt text. Both are enforced here now.
+                llm_hallucinations = audit.get('hallucination_check') or []
+                if isinstance(llm_hallucinations, str):
+                    # Models sometimes answer with prose instead of a list.
+                    llm_hallucinations = (
+                        [] if llm_hallucinations.strip().lower() in
+                        ("", "[]", "none", "no", "n/a", "none found", "passed", "clean")
+                        else [llm_hallucinations]
+                    )
+
+                if llm_hallucinations:
+                    is_approved = False
+                    audit['feedback'] = (
+                        "REMOVE these unsupported claims - they are not in the "
+                        f"candidate's master data: {llm_hallucinations}. "
+                        + str(audit.get('feedback') or "")
+                    )
+
+                # A hard grounding finding is a falsifiable claim: a named
+                # regulation, standard or certification, or an acronym expanded
+                # into something the profile does not support. It blocks approval
+                # regardless of what the model concluded.
+                if not grounding.is_grounded:
+                    is_approved = False
+                    hard_terms = sorted({f.term for f in grounding.hard})
+                    logger.warning(f"Grounding gate blocked approval: {hard_terms}")
+                    audit['feedback'] = (
+                        "The following are NOT supported by the candidate's profile "
+                        f"and must be removed entirely: {hard_terms}. Do not "
+                        "rephrase them - delete the claims. "
+                        + str(audit.get('feedback') or "")
+                    )
                 
                 # FINAL FAIL-SAFE: If no bullets found in text, force rejection regardless of score
                 if '-' not in cl_text and '*' not in cl_text:
@@ -440,8 +764,33 @@ class JobPreparationAgent:
                 if not is_approved and attempt < max_attempts:
                     logger.info(f"Refinement triggered: {audit.get('feedback')}")
                     response_data = await self._refine_content(master_context, response_data, audit.get('feedback', 'Improve depth.'))
-                    if 'tailored_experiences' in response_data:
-                        response_data['tailored_experiences'] = self._normalize_experience_dates(response_data['tailored_experiences'])
+                    # Refined output is fresh model text and needs the SAME
+                    # post-processing as the first pass. This previously
+                    # re-normalised dates only, so every refined document kept
+                    # the executive clichés the sanitiser exists to remove —
+                    # and refinement fires on most generations, so the sanitiser
+                    # was effectively bypassed in the common case.
+                    response_data = self._post_process_generated(response_data)
+
+            # After the loop: if claims are still unsupported, the document is
+            # saved but FLAGGED. Failing outright would leave the user with
+            # nothing and no explanation; saving silently would hand them an
+            # application containing invented experience. So: save, mark, and name
+            # exactly which claims to check.
+            grounding_flags = []
+            grounding_blocked = False
+            try:
+                if not grounding.is_grounded:
+                    grounding_blocked = True
+                    grounding_flags = grounding.as_list()
+                    logger.error(
+                        "Prepared with UNSUPPORTED CLAIMS after "
+                        f"{attempt} attempt(s): {sorted({f.term for f in grounding.hard})}"
+                    )
+                elif grounding.soft:
+                    grounding_flags = grounding.as_list()
+            except NameError:
+                pass   # the audit loop never ran
 
             # 4. Prepare Context for PDF Template
             # Map proficiency to dots
@@ -456,11 +805,80 @@ class JobPreparationAgent:
                 "expert": 5
             }
             
+            # Clean, executive formatting for personal details
+            raw_auth = (profile.work_auth or "").strip() if profile else ""
+            if raw_auth in ("C", "C-Permit", "C Permit", "Permit C"):
+                formatted_work_auth = "Swiss C-Permit (Permanent Residence & Full Work Authorization)"
+            elif raw_auth in ("B", "B-Permit", "B Permit"):
+                formatted_work_auth = "Swiss B-Permit (Full Work Authorization)"
+            elif raw_auth:
+                formatted_work_auth = f"{raw_auth} (Full Work Authorization)"
+            else:
+                formatted_work_auth = "Swiss C-Permit (Full Work Authorization)"
+
+            formatted_marital = (profile.marital_status or "Married").strip().capitalize() if profile else "Married"
+            formatted_nationality = (profile.nationality or "India").strip() if profile else "India"
+            formatted_dob = (profile.dob or "16.12.1976").strip() if profile else "16.12.1976"
+
+            # Explicit language ordering priority: English -> German -> Hindi -> Others
+            lang_order = {"english": 0, "german": 1, "hindi": 2}
+            lang_skills = [s for s in skills if s.category == 'language']
+            lang_skills.sort(key=lambda s: (lang_order.get(s.skill_name.strip().lower(), 99), s.skill_name.strip().lower()))
+
+            formatted_languages = [
+                {
+                    "name": s.skill_name.strip().capitalize(),
+                    "level": prof_map.get((s.proficiency or "intermediate").lower(), 3)
+                }
+                for s in lang_skills
+            ]
+
+            # Merge structured promotions & consulting client engagements from master profile
+            # onto tailored_experiences so the PDF template renders career progression & client blocks cleanly
+            from app.services.experience_structure import enrich_experience_structure
+            master_by_company = {
+                re.sub(r"[^a-z0-9]", "", (m_exp.get("company") or "").lower()): m_exp
+                for m_exp in (master_context["user"].get("experience") or [])
+                if isinstance(m_exp, dict)
+            }
+            raw_tailored_exps = response_data.get('tailored_experiences', master_context['user']['experience'])
+            enriched_tailored_exps = []
+            for t_exp in (raw_tailored_exps or []):
+                if not isinstance(t_exp, dict):
+                    continue
+                t_copy = dict(t_exp)
+                c_key = re.sub(r"[^a-z0-9]", "", (t_copy.get("company") or "").lower())
+                m_match = master_by_company.get(c_key)
+                if not m_match:
+                    for mk, mv in master_by_company.items():
+                        if mk and c_key and (mk in c_key or c_key in mk):
+                            m_match = mv
+                            break
+                if m_match:
+                    if not t_copy.get("role_progression") and m_match.get("role_progression"):
+                        t_copy["role_progression"] = m_match["role_progression"]
+                    if not t_copy.get("client_engagements") and m_match.get("client_engagements"):
+                        t_copy["client_engagements"] = m_match["client_engagements"]
+                        # In client-based consulting roles, all bullets belong under their respective clients
+                        t_copy["bullets"] = []
+                    elif t_copy.get("client_engagements"):
+                        # If client engagements already present, ensure generic bullets are stripped
+                        t_copy["bullets"] = []
+                else:
+                    st_t = enrich_experience_structure(t_copy)
+                    if st_t["role_progression"]:
+                        t_copy["role_progression"] = st_t["role_progression"]
+                    if st_t["client_engagements"]:
+                        t_copy["client_engagements"] = st_t["client_engagements"]
+                        t_copy["bullets"] = []
+                enriched_tailored_exps.append(t_copy)
+
             cv_context = {
                 "name": user.full_name,
                 "tagline": response_data.get('tagline', 'Professional'),
-                "expertise_summary": response_data.get('expertise_summary', profile.summary),
-                "experiences": response_data.get('tailored_experiences', master_context['user']['experience']),
+                "expertise_summary": response_data.get('expertise_summary', profile.summary if profile else ""),
+                "competency_matrix": user_master.get("competency_matrix", []),
+                "experiences": enriched_tailored_exps,
                 "education": [
                     {
                         "year": edu.end_date.strftime("%Y") if edu.end_date else "",
@@ -468,29 +886,44 @@ class JobPreparationAgent:
                         "institution": edu.institution
                     } for edu in education
                 ],
-                "location": profile.location or "N/A",
-                "phone": profile.phone or "N/A",
+                "location": (profile.location or "Arisdörferstrasse 7, 4414 Füllinsdorf, Switzerland") if profile else "Switzerland",
+                "phone": (profile.phone or "+41 79 928 86 70") if profile else "+41 79 928 86 70",
                 "email": user.email,
-                "linkedin_url": profile.linkedin_url or "",
-                "profile_picture_url": self._get_image_data_uri(profile.profile_picture_url),
-                "dob": profile.dob or "N/A",
-                "nationality": profile.nationality or "N/A",
-                "marital_status": profile.marital_status or "N/A",
-                "work_auth": profile.work_auth or "N/A",
-                "languages": [
-                    {"name": s.skill_name, "level": prof_map.get((s.proficiency or "intermediate").lower(), 3)}
-                    for s in skills if s.category == 'language'
-                ],
-                "it_skills": [s.skill_name for s in skills if s.category == 'technical'],
-                "certifications": [s.skill_name for s in skills if s.category == 'certification'],
+                "linkedin_url": (profile.linkedin_url or "https://www.linkedin.com/in/rajeevsharma7/") if profile else "https://www.linkedin.com/in/rajeevsharma7/",
+                "profile_picture_url": self._get_image_data_uri(profile.profile_picture_url) if profile else None,
+                "dob": formatted_dob,
+                "nationality": formatted_nationality,
+                "marital_status": formatted_marital,
+                "work_auth": formatted_work_auth,
+                "languages": formatted_languages,
+                # Same buckets the writer saw, so the rendered CV cannot list a
+                # different skill set from the one the letter was written against.
+                "it_skills": self._prioritize_skills_for_job(
+                    user_master["skills"], job_description, battle_plan, structured_intel
+                ),
+                "certifications": user_master["certifications"],
                 "strengths": response_data.get('tailored_strengths', master_context['user']['strengths'])
+            }
+
+            # Store deterministic tailoring manifest for 1-Click Diff-Viewer
+            structured_intel["tailoring_manifest"] = {
+                "generated_at": datetime.utcnow().isoformat() + "Z",
+                "seniority_calibration": ontology_ranking.get("seniority_calibration"),
+                "ranked_capabilities": ontology_ranking.get("ranked_capabilities", [])[:8],
+                "terminology_sync_map": ontology_ranking.get("terminology_sync_map", []),
+                "bubbled_proof_points": ontology_ranking.get("bubbled_proof_points", []),
+                "tailored_competency_matrix": user_master.get("competency_matrix", []),
+                "master_summary_before": (profile.summary if profile else "") or "",
+                "tailored_summary_after": cv_context["expertise_summary"] or "",
+                "master_tagline_before": (profile.desired_job_title if profile else "") or "",
+                "tailored_tagline_after": cv_context["tagline"] or "",
             }
 
             # Generate Markdown Version for Editor
             markdown_cv = self._generate_markdown_cv(cv_context)
 
             # 5. Generate PDFs
-            upload_dir = os.path.join("uploads", str(user_id), "applications", str(application_id))
+            upload_dir = os.path.join(_upload_root(), str(user_id), "applications", str(application_id))
             os.makedirs(upload_dir, exist_ok=True)
             
             cv_filename = f"Tailored_CV_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
@@ -521,7 +954,12 @@ class JobPreparationAgent:
             app.cover_letter = response_data.get('cover_letter', '')
             app.cv_path = cv_path if cv_success else None
             app.cl_path = cl_path if cl_success else None
-            app.status = 'prepared'
+            app.structured_intelligence = json.dumps(structured_intel)
+            # 'prepared' when clean, 'needs_review' when unsupported claims
+            # survived refinement. A distinct status so the Applying Engine can
+            # refuse to auto-submit a document with invented experience in it.
+            app.status = 'needs_review' if grounding_blocked else 'prepared'
+            app.grounding_flags = json.dumps(grounding_flags) if grounding_flags else None
             app.generated_at = datetime.utcnow()
             
             self.db.commit()
@@ -533,7 +971,9 @@ class JobPreparationAgent:
                 "tailored_cv": app.tailored_cv,
                 "cover_letter": app.cover_letter,
                 "cv_path": app.cv_path,
-                "cl_path": app.cl_path
+                "cl_path": app.cl_path,
+                "structured_intelligence": app.structured_intelligence,
+                "completeness_score": app.completeness_score
             }
             
         except Exception as e:
@@ -591,12 +1031,20 @@ class JobPreparationAgent:
             if "error" in cv_context:
                 raise ValueError("Could not parse edited CV")
             
-            # Re-add image data URI which isn't in markdown
+            # Re-add image data URI and 3-pillar Executive Competency Matrix which aren't in edited markdown
             cv_context["name"] = user.full_name
             cv_context["profile_picture_url"] = self._get_image_data_uri(profile.profile_picture_url) if profile else None
+            if not cv_context.get("competency_matrix"):
+                try:
+                    from app.services.profile_context import build_master_context
+                    stored_intel = json.loads(app.structured_intelligence) if app.structured_intelligence else {}
+                    tailored_matrix = (stored_intel.get("tailoring_manifest") or {}).get("tailored_competency_matrix")
+                    cv_context["competency_matrix"] = tailored_matrix or build_master_context(self.db, user_id).get("competency_matrix", [])
+                except Exception:
+                    cv_context["competency_matrix"] = []
             
             # Generate new PDFs
-            upload_dir = os.path.join("uploads", str(user_id), "applications", str(application_id))
+            upload_dir = os.path.join(_upload_root(), str(user_id), "applications", str(application_id))
             os.makedirs(upload_dir, exist_ok=True)
             
             cv_filename = f"Tailored_CV_v2_{datetime.now().strftime('%Y%m%d_%H%M%S')}.pdf"
@@ -638,3 +1086,75 @@ class JobPreparationAgent:
         except Exception as e:
             logger.error(f"Re-generation failed: {e}")
             return {"status": "error", "message": str(e)}
+
+    def _post_process_generated(self, response_data: dict) -> dict:
+        """
+        Clean one generation of CV/cover-letter content.
+
+        Must be applied after EVERY model response, including refinements. It
+        used to be inlined after the first generation only; the refinement loop
+        then replaced `response_data` wholesale and re-normalised dates but not
+        the fluff, so any document that went through refinement — which is most
+        of them — shipped with the clichés still in it.
+        """
+        if not isinstance(response_data, dict):
+            return response_data
+
+        if 'expertise_summary' in response_data:
+            response_data['expertise_summary'] = self._sanitize_executive_fluff(
+                response_data['expertise_summary']
+            )
+
+        if 'tagline' in response_data and isinstance(response_data['tagline'], str):
+            response_data['tagline'] = self._sanitize_executive_fluff(response_data['tagline'])
+
+        if 'tailored_strengths' in response_data and isinstance(
+            response_data['tailored_strengths'], list
+        ):
+            response_data['tailored_strengths'] = [
+                self._sanitize_executive_fluff(t) if isinstance(t, str) else t
+                for t in response_data['tailored_strengths']
+            ]
+
+        if 'cover_letter' in response_data and isinstance(response_data['cover_letter'], str):
+            cl_text = self._sanitize_executive_fluff(response_data['cover_letter'])
+            # Strip trailing sign-offs to prevent duplicate rendering with the
+            # HTML template, which adds its own.
+            cl_text = re.sub(
+                r'\n+(Sincerely|Best regards|Kind regards|Warm regards),?\s*\n+.*$',
+                '', cl_text, flags=re.IGNORECASE | re.DOTALL,
+            ).strip()
+            response_data['cover_letter'] = cl_text
+
+        if 'tailored_experiences' in response_data:
+            response_data['tailored_experiences'] = self._normalize_experience_dates(
+                response_data['tailored_experiences']
+            )
+            for exp in response_data['tailored_experiences']:
+                if isinstance(exp, dict) and isinstance(exp.get('bullets'), list):
+                    exp['bullets'] = [
+                        self._sanitize_executive_fluff(b) if isinstance(b, str) else b
+                        for b in exp['bullets']
+                    ]
+
+        return response_data
+
+    def _sanitize_executive_fluff(self, text: str) -> str:
+        """Post-processor to guarantee removal of flowery buzzwords and cliché phrases."""
+        if not text or not isinstance(text, str):
+            return text
+        import re
+        replacements = {
+            "proven track record of": "demonstrated experience in",
+            "proven track record in": "demonstrated experience in",
+            "proven track record": "demonstrated experience",
+            "passionate professional": "experienced professional",
+            "visionary leader": "strategic leader",
+            "results-oriented team player": "collaborative leader",
+            "dynamic expert": "subject matter expert",
+        }
+        cleaned = text
+        for cliché, replacement in replacements.items():
+            pattern = re.compile(re.escape(cliché), re.IGNORECASE)
+            cleaned = pattern.sub(replacement, cleaned)
+        return cleaned

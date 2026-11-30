@@ -27,34 +27,30 @@ class PDFService:
         template = Template(template_content)
         return template.render(**context)
 
-    def _generate_pdf_sync(self, html_content: str, output_path: str) -> bool:
-        """Synchronous version of PDF generation to be run in a separate thread."""
-        from playwright.sync_api import sync_playwright
+    async def generate_pdf(self, html_content: str, output_path: str) -> bool:
+        """Generate a PDF from HTML content using Playwright Async API."""
+        from playwright.async_api import async_playwright
         try:
-            with sync_playwright() as p:
-                browser = p.chromium.launch(headless=True)
-                page = browser.new_page()
-                page.set_content(html_content, wait_until="load", timeout=60000)
-                page.pdf(
+            async with async_playwright() as p:
+                browser = await p.chromium.launch(headless=True)
+                page = await browser.new_page()
+                await page.set_content(html_content, wait_until="load", timeout=60000)
+                await page.pdf(
                     path=output_path,
                     format="A4",
                     print_background=True,
                     margin={"top": "0", "right": "0", "bottom": "0", "left": "0"}
                 )
-                browser.close()
+                await browser.close()
                 return True
         except Exception as e:
-            logger.error(f"Sync PDF Error: {e}")
+            logger.error(f"Async PDF Error: {e}")
             import traceback
-            with open("c:\\Users\\rajeev\\career_revolution\\debug_pdf_error.log", "a") as f:
-                f.write(f"\n--- Sync PDF Error at {datetime.now()} ---\n")
+            with open("c:\\Users\\rajeev\\career_revolution\\debug_pdf_error.log", "a", encoding="utf-8") as f:
+                f.write(f"\n--- Async PDF Error at {datetime.now()} ---\n")
                 f.write(f"Error: {e}\n")
                 f.write(f"Traceback: {traceback.format_exc()}\n")
             return False
-
-    async def generate_pdf(self, html_content: str, output_path: str) -> bool:
-        """Generate a PDF from HTML content by offloading to a sync thread (Windows fix)."""
-        return await asyncio.to_thread(self._generate_pdf_sync, html_content, output_path)
 
     async def create_cv_pdf(self, context: Dict[str, Any], output_path: str) -> bool:
         """Helper to create a CV PDF from the modern template."""

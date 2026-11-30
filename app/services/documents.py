@@ -15,7 +15,11 @@ from app.models.schemas import DocumentCreate, DocumentType
 class DocumentService:
     """Service for handling document uploads and management."""
     
-    def __init__(self, upload_base_path: str = "uploads"):
+    def __init__(self, upload_base_path: str = None):
+        # One root for every stored file: `settings.upload_base_path`.
+        if upload_base_path is None:
+            from app.config import settings
+            upload_base_path = settings.upload_base_path or "uploads"
         self.upload_base_path = upload_base_path
         os.makedirs(upload_base_path, exist_ok=True)
     
@@ -30,8 +34,21 @@ class DocumentService:
     ) -> UserDocument:
         """Save an uploaded document."""
         
-        # Generate unique filename
-        file_extension = os.path.splitext(original_filename)[1]
+        # Generate unique filename.
+        #
+        # The extension is what decides how this file is served later, so it is
+        # taken from the allowlist rather than from the caller's string. The
+        # HTTP layer already validates (SEC-2), but `save_document` is reachable
+        # from scripts too, and a stored `.html` would be a live XSS payload
+        # whichever way it got there.
+        from app.services.upload_validation import extension_of, allowed_extensions
+
+        file_extension = extension_of(original_filename)
+        if file_extension not in allowed_extensions():
+            raise ValueError(
+                f"Refusing to store '{original_filename}': extension "
+                f"'{file_extension or '(none)'}' is not an accepted type."
+            )
         unique_filename = f"{uuid.uuid4()}{file_extension}"
         
         # Create user-specific directory

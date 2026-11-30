@@ -65,10 +65,10 @@ REM Wait for backend to start
 echo Waiting for backend to start (5 seconds)...
 timeout /t 5 /nobreak >nul
 
-REM Step 4: Open frontend
+REM Step 4: Open frontend via localhost (NOT as file:// — API calls need a real server origin)
 echo.
 echo Opening frontend in browser...
-start "" "simple_frontend\index.html"
+start "" "http://localhost:8010"
 
 echo.
 echo ========================================
@@ -76,8 +76,8 @@ echo SYSTEM STARTED SUCCESSFULLY!
 echo ========================================
 echo.
 echo Backend API: http://localhost:8010
-echo Frontend: simple_frontend/index.html
-echo API Docs: http://localhost:8010/docs
+echo Frontend:    http://localhost:8010
+echo API Docs:    http://localhost:8010/docs
 echo.
 echo Instructions:
 echo 1. Register a new account in the frontend

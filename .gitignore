@@ -43,3 +43,14 @@ Thumbs.db
 .pytest_cache/
 .coverage
 htmlcov/
+
+# Database backups (hold profile data, saved portal credentials, email data)
+*.db.bak*
+*.bak_*
+
+# Local working area (quarantined uploads, one-off scripts)
+scratch/
+
+# SQLite live journal files (contain database contents)
+*.db-shm
+*.db-wal

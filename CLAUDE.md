@@ -1,0 +1,1369 @@
+# Career Revolution — Comprehensive Guide & Feature Reference (`CLAUDE.md`)
+
+**Version**: 2.0 (November 2026)  
+**System Architecture**: FastAPI Backend (Python) + Modular Vanilla JS/Bootstrap Frontend (`simple_frontend`) + Autonomous Multi-Agent Automation Engine + SQLite Database.
+
+---
+
+## 0. Engineering Principles
+
+> These frame every decision in this codebase. Where a principle conflicts with
+> a quick fix, the principle wins. Read this before §5 (architecture) or §6 (testing).
+
+This is a **professional product intended to scale globally** — not a personal
+script that happens to work on one machine, in one country, for one user.
+Switzerland is the first market, not the only one; user 1 is the first user, not
+the only one. Write every feature as if a user in Singapore signs up tomorrow.
+
+### 0.1 Global by default
+
+Nothing may be hardcoded to a single country, language, locale, currency or
+timezone. Region-specific knowledge belongs in **data** (lookup tables, config),
+never in **logic** (branches, literals).
+
+- Country always resolves through `app/services/country_resolver.py`.
+- LinkedIn search derives its country from the profile; verified `geoId`s live in
+  a dict with a documented fallback, never inline in a URL string.
+- City, alias and keyword lists are module-level data, extensible without
+  touching control flow.
+- Assume non-English postings. A German or French title is a first-class input,
+  not an edge case — matching logic must not require English tokens.
+
+### 0.2 Poka-yoke — the app absorbs user error
+
+Design so the wrong thing is **hard to do, and impossible to do silently.** The
+user should not need to know the system's internals to avoid breaking it.
+
+**The cardinal rule: a bad input must never produce a silently empty result.**
+That is the worst failure mode in this codebase's history — every major defect
+found so far presented as a blank screen with a 200 OK, not as an error.
+
+Apply in this order:
+
+1. **Make the invalid state unrepresentable.** `normalize_country()` returns a
+   canonical name or `None` — it *cannot* return free text, so a poisoned join
+   key can no longer exist.
+2. **Constrain at the source.** Dropdowns are populated from the same canonical
+   list the backend validates against, so the two cannot drift.
+3. **Reject loudly at the boundary.** `/jobs/sources/run` returns 400 on an
+   unsupported country rather than accepting it and writing it to the DB.
+4. **Degrade safely, never silently.** An unrecognised filter falls back to a
+   sensible default *and logs a warning* — it never narrows the result set to
+   zero without explanation.
+5. **Unknown is not a reason to exclude.** Missing data must not be treated as
+   a failed match. See §5 invariant 2.
+6. **Self-heal.** Schema auto-migration on import; migration scripts default to
+   a dry run and take a timestamped backup before `--apply`.
+7. **Empty states must diagnose.** If a view is empty, tell the user *why* and
+   what to change — never a bare "no results".
+
+When adding a feature, ask: *what is the most likely user mistake here, and does
+the app absorb it or punish it?*
+
+### 0.3 Find an issue → propose the fix
+
+**Reporting a problem without a solution is half an answer.** Any issue raised —
+in review, in an audit, in passing — must come with:
+
+- **Root cause**, not the symptom. "My Matches is empty" is a symptom; "the
+  country filter joins on a non-canonical value" is a cause.
+- **A concrete proposed fix**, specific enough to act on.
+- **Blast radius** — what else this affects, and how it presents to the user.
+- **Either the implementation, or an explicit reason it is out of scope** plus
+  what it would take.
+
+Corollaries:
+
+- **Fix the cause, not the symptom.** When a query keyed on a free-text column
+  broke, the fix was to key it on the canonical column — not to migrate the
+  free-text values and leave the fragile query in place.
+- **Leave the guard behind.** A fix is not complete until something prevents the
+  regression: a test, a constraint, a type, or a validation boundary.
+- **Record what is knowingly deferred.** Anything not fixed goes in §5
+  "Known gaps" with its consequence, so it is a decision rather than an
+  oversight.
+
+### 0.4 Scale assumptions
+
+Write for N sources, N jobs and N users from the start.
+
+- **No per-row queries inside loops.** Pre-load into a dict and look up.
+- **Long-running work belongs in a background job**, not an HTTP request.
+  *(Currently violated — see §5 Known gaps. Do not add to the violation.)*
+- **Bound every resource**: page-size caps, per-source timeouts, concurrency
+  semaphores, result limits.
+- **Global tables need an owner.** `JobSource` has no `user_id`, so mutating it
+  affects every user — those endpoints are admin-guarded. Any new shared table
+  must decide its ownership model explicitly.
+
+### 0.5 Do the work once, store it once
+
+Every expensive thing this app does — fetching a page, calling a model, deriving
+a field — must happen **once**, at the point where the answer is first available,
+and be **stored in exactly one place**.
+
+Two duplications had already cost real money and correctness:
+
+- **The same page fetched twice.** `job_enrichment` and `job_liveness` each
+  performed their own `requests.get()` of the same posting URL, in separate
+  sweeps, and each parsed the same `<script type="application/ld+json">` block —
+  one for `datePosted`, the other for `validThrough`. Now `posting_capture`
+  fetches once and both parsers read that single response.
+- **The same fact stored twice.** `JobOpportunity.relevance_score` and
+  `JobMatch.relevance_score` both existed; the first was written once as `0` and
+  read by nothing. Two columns with one name means no reader can tell which is
+  authoritative.
+
+Rules:
+
+1. **Capture at the source.** If you are already fetching a page or calling an
+   API, extract everything it offers in that pass. Greenhouse was called with
+   `?content=true` and the description thrown away; jobs.ch's `publicationDate`
+   was read, formatted into a display string, and discarded as data. A second
+   trip to recover what you already had is pure waste.
+2. **One field, one owner.** Derived values live in one column. If two places
+   need it, they read the same column — they do not each keep a copy.
+3. **Never re-do completed work.** Capture skips postings that already have a
+   body (`enriched_at` set). A weekly run costs the new postings only; the first
+   run over 1,024 postings took 204 seconds, subsequent ones take seconds.
+4. **Compose, don't re-implement.** `posting_capture` calls
+   `liveness.verdict_from_response()` rather than carrying its own copy of the
+   closure rules. Two implementations of one rule *will* drift, and then the
+   capture path and the sweep disagree about whether the same job is open.
+5. **Idempotence.** Re-running any stage must converge, not accumulate.
+   Re-ingesting a job updates it; it does not insert a second row, and it never
+   downgrades a captured 8,000-character posting to a 40-character teaser.
+
+### 0.6 LLM calls are the budget — two providers, one job each
+
+Model calls are the only part of this system that costs money per operation, so
+they are governed by policy, not by attention.
+
+**The provider set is closed:**
+
+| Provider | Role | Models |
+|---|---|---|
+| **DeepSeek** | **All text work** | `deepseek-chat` (MICRO), `deepseek-reasoner` (POWER) |
+| **Gemini** | **Vision only** — screenshots, scanned documents | `gemini-3.5-flash` |
+
+No other provider may be configured. Claude/Anthropic support was **removed**,
+not left dormant: an unused code path that can still spend money is a liability,
+not flexibility. There is no `settings.llm_provider` any more — it used to select
+Gemini *or* Claude for everything, which meant the same task could bill to
+different vendors on different days and nobody could answer what a feature cost.
+`llm_budget.assert_provider_allowed()` **raises** on anything else rather than
+falling back, because a silent fallback is exactly how a bill arrives from a
+model nobody configured.
+
+**Routing is a property of the task, not a runtime choice.** `LLMBridge` takes no
+`provider` argument. `bridge.text()` goes to DeepSeek; `bridge.vision()` goes to
+Gemini.
+
+**Prefer text over vision, always.** Vision is the expensive tier and is only
+correct when the answer is genuinely visual. Liveness is a fact-extraction
+question — a closure banner below the fold is plain in the HTML and invisible in
+a screenshot. Vision earns its place for *structural* questions ("is this page a
+job board at all?"), which is why `source_discovery` uses it and
+`job_liveness` does not.
+
+**Tier discipline:** MICRO unless the task cannot be done from text. POWER only
+for multi-document strategic reasoning.
+
+### 0.7 Every limit is enforced, counted, and visible
+
+A limit that is documented but not enforced is not a limit. See
+`app/services/llm_budget.py`.
+
+- **200 calls per provider per day** (`LLM_DAILY_CALL_CAP`), counted in the
+  `llm_usage` table — **persisted, not in memory**. An in-memory counter would
+  hand the app a fresh allowance on every restart, which is meaningless
+  precisely when something is crash-looping.
+- **Reserve before the call, not after.** A call that is made and then fails
+  still cost money, and a crash between call and bookkeeping must not create
+  free allowance.
+- **Refused calls are counted separately** (`refused`, not `calls`), or the
+  counter stops meaning "what we spent" and the cap ratchets against itself.
+- **Loop detection.** The same prompt fingerprint more than
+  `LLM_LOOP_REPEAT_THRESHOLD` times inside `LLM_LOOP_WINDOW_SECONDS` is refused
+  as a retry loop. An agent retrying a failing call is what turns a small bug
+  into a large overnight bill. A blocked call never reaches the network, so it
+  is not billed against the daily allowance either.
+- **Refusal is loud.** Every refusal returns `llm_refused: True` with a
+  human-readable reason *and* raises a `SystemIssue`. A budget that quietly
+  disables features leaves the operator looking at a broken app with no reason
+  for it — worse than having no budget at all.
+
+If the workload genuinely needs more than 200 calls, that is a decision for the
+operator to make by raising the cap, having been told. It is never a thing the
+app decides by itself.
+
+#### LLM Loop Prevention Checklist (Mandatory Review When Coding or Using LLMs)
+
+Every loop that calls `LLMBridge` (`bridge.text()`, `bridge.vision()`, `bridge.multimodal()`, or `LLMAnalysisService`) MUST satisfy these five rules. Measured in production on `2026-11-26 22:32:01` (`App #15` and `App #16` on `jobs.ch`): `probe_and_prepare_portal` ran a 6-step `for step in range(6)` loop with no stuck-state guard and no handler for `PageState.OVERLAY`, sending the identical `_DOM_CLASSIFY_PROMPT` to DeepSeek 6 times in 5 minutes and triggering `LLM_LOOP_SUSPECTED`.
+
+1. **Every multi-step browser/agent loop MUST have a stuck-state signature guard (`MAX_SAME_STATE_REPEATS <= 3`).**
+   Never write a `for step in range(N)` or `while` loop around `PageAnalyst.analyse()` or `FormFiller.fill_step()` without comparing `(state, len(fields), top_field_labels)` against the previous iteration and breaking after at most 2–3 identical consecutive states. Both `ApplyOrchestrator.run()` and `AutoApplyAgent.probe_and_prepare_portal()` enforce this.
+2. **Every `PageState` enum value MUST have an explicit branch in every state loop.**
+   A loop that handles `JOB_DESCRIPTION`, `LOGIN`, `REGISTER`, `EMAIL_VERIFY`, `FORM_STEP`, and `REVIEW` but forgets `OVERLAY`, `LOADING`, or `UNKNOWN` will silently `continue` to the next iteration without changing the page, re-sending the exact same DOM prompt until the loop guard trips.
+3. **Never escalate to Vision (`GEMINI`) or retry when a call returns `llm_refused: True`.**
+   When `check_and_reserve()` refuses a call, it returns `{"error": ..., "llm_refused": True}`. Because a refusal dict has no `"confidence"` key, `PageAnalysis.confidence` defaults to `0`. `PageAnalysis.needs_vision` and `FormFiller.fill_step()` MUST check `if self.llm_refused: return False` — otherwise a text refusal (`DEEPSEEK`) immediately cascades into a vision call (`GEMINI`), and `ApplyOrchestrator` / `probe_and_prepare_portal` must abort the loop on `llm_refused`.
+4. **Reset in-memory loop tracking at independent run boundaries, never inside a loop.**
+   Call `llm_budget.reset_loop_state()` at the start of an independent user-initiated or batch-item run (`ApplyOrchestrator.run()`, `probe_and_prepare_portal()`) so back-to-back applications on the same ATS domain do not false-positive across separate jobs, while keeping the guard active across all iterations *within* a run.
+5. **Use deterministic DOM classification before calling an LLM on known ATS shells.**
+   If the page state can be determined from deterministic DOM selectors (e.g., SAP SuccessFactors `#career_ns` / `span[id$="_submitBtn"]`, Workday `[data-automation-id="createAccountSubmitButton" | "signInSubmitButton" | "bottom-navigation-next-button" | "adventureButton"]`), return the `PageAnalysis` deterministically in `PageAnalyst.analyse()` rather than spending a DeepSeek call on every step.
+
+### 0.8 Problems go on the banner, not only in the log
+
+**Every failure in this codebase's history reached the user as a blank screen
+with a 200 OK, or as a feature that quietly did nothing.** The server log is not
+a user interface.
+
+`app/services/system_issues.py` + `GET /system/issues` + the
+`#systemIssueBanner` element are the channel. The instance is operated by its
+admin, so the banner is the right surface: the person who needs to know the
+crawl failed is the person logged in.
+
+Rules:
+
+- **Keyed by a stable `code`**, never by message text. Re-raising the same
+  condition updates one row and increments `occurrences` — "the LLM cap was hit
+  40 times today" is one problem with a magnitude, not 40 problems.
+- **Magnitude is part of the diagnosis.** Show the count and the last
+  occurrence, not just the message.
+- **Dismissal is not resolution.** The operator can clear the banner, but the
+  issue returns when the condition next raises it. A problem the app still has
+  must not be permanently hideable.
+- **Assert health unconditionally.** `resolve_issue()` is safe to call when no
+  such issue exists, so a healthy path never has to check whether it previously
+  complained.
+- **Diagnostics must never break what they describe.** A failure to fetch or
+  record an issue is swallowed; the banner degrades to silent, never to a broken
+  page.
+
+Conditions currently wired: LLM daily cap reached, LLM loop suspected, LLM
+provider unconfigured, capture run failed or returned nothing, job data older
+than `DATA_STALE_AFTER_DAYS`.
+
+### 0.9 A generated document may only assert what the profile supports
+
+The Applying Engine writes CVs and cover letters in the user's name. A fabricated
+claim there is the highest-cost failure this system can produce: it is sent to a
+real employer, and it collapses in an interview.
+
+**The profile is the only permitted source of facts about the candidate.** Naming
+the employer or describing *their* business is fine; asserting that the candidate
+has done something is not.
+
+Three layers, because the first two can be talked out of a verdict and the third
+cannot:
+
+1. **One assembler.** `app/services/profile_context.py` builds both what the
+   writer may draw on and what a claim is checked against. They must come from
+   one place: when the writer's view was narrower, a grounding check built on it
+   flagged *true* statements — "fluent in German" is genuine (German is a
+   `language` skill) but the writer's view never passed languages.
+2. **The critic gets the master data.** `_audit_content()` asked the model to
+   "list any claims not in the Master Data" and was never given the Master Data.
+   The check was structurally impossible and silently approved everything.
+3. **A deterministic backstop.** `app/services/claim_grounding.py` needs no model
+   and cannot be persuaded. It caught GDPR, EFTA, "Guest Experience Technology"
+   and an invented acronym expansion on a real letter, for free.
+
+**Enforce in code, never in the prompt.** `hallucination_check` existed only
+inside the prompt text and was never read; the pipeline trusted `is_approved` —
+the model's verdict on its own output. Both are now enforced in Python.
+
+**Calibrate, or the gate gets switched off.** Only *falsifiable* claims block:
+named regulations, standards and certifications, and acronyms expanded into
+something unsupported. A general ungrounded acronym (GRC, NPV, IRR) is advisory —
+it usually means the profile is thinner than the CV. The first version made every
+ungrounded acronym blocking and produced 11 findings on a broadly accurate
+letter; a gate that blocks everything protects nothing.
+
+**Never silently ship a flagged document.** If claims survive refinement, the
+application is saved with status `needs_review` and `grounding_flags` naming
+them. Failing outright leaves the user with nothing; saving silently hands them
+invented experience.
+
+### 0.10 A profile change must reach the user's matches
+
+Nothing in the profile path is cached — `build_master_context()` and
+`ProfileGovernanceService` read the database on every call. The failure was that
+nothing *ran*: alignment happened only on two manual buttons, the post-crawl
+worker, and the weekly capture. A user could change their target title, see an
+identical My Matches ranked against the old profile, and get no indication
+anything needed clicking — for up to seven days.
+
+Every profile mutation now calls `profile_change.request_realign()`, which:
+
+- **marks matches stale first**, synchronously, so a launch failure degrades to
+  "the banner tells you to click Target Scoring", never to "your matches are
+  silently wrong";
+- **launches a debounced background re-align** that refuses to run beside a crawl
+  or another alignment, because they write the same `JobMatch` rows;
+- **clears the mark only when a re-align completes.**
+
+The re-align must never break the edit. The user asked to change their profile,
+not to re-rank jobs, so a scheduling failure is logged and swallowed.
+
+### 0.11 Private bytes need a route, not a mount
+
+One line — `app.mount("/uploads", StaticFiles(directory="uploads"))` — made every
+user's CV, certificate, photo and generated application PDF downloadable by
+anyone who could reach the port. No token, no session. Measured before the fix:
+an unauthenticated `GET` returned a 233,924-byte `.docx` with HTTP 200, and 319
+tailored CVs and cover letters sat under predictable, date-stamped names.
+
+**A UUID filename is not an access control.** The app published those
+filenames — `profile_picture_url`, and the Documents tab built the URL
+client-side — so the one thing standing between a stranger and a CV was a string
+the app handed out.
+
+Rules:
+
+- **Every byte we store is served by an endpoint that resolves it through the
+  database**, so the ownership check and the lookup are the same query:
+  `GET /documents/{id}/file`,
+  `GET /applications/{id}/materials/{cv|cover_letter}`. A path component never
+  addresses a file — `which` selects a *column*.
+- **An upload's extension is a claim; its first bytes are the evidence.**
+  `app/services/upload_validation.py` holds one table answering both halves of
+  one question (§0.5): what may be stored, and what it is served as. A `.pdf`
+  that does not start `%PDF-` is refused rather than stored and later served as
+  `application/pdf`.
+- **Never echo back a caller-supplied MIME type.** `UploadFile.content_type`
+  and `UserDocument.mime_type` both originate with the uploader. Serving a
+  `.png` as `text/html` from our own origin is how the bearer token in
+  `localStorage` leaves the building.
+- **Anything not provably inert is `attachment`, with `nosniff`.** Only PDF and
+  raster images render in place.
+- **Sanitise the filename at the boundary.** `original_filename` is rendered
+  into the frontend with `innerHTML`; cleaning it on the way in makes every
+  present and future reader safe without having to find them all.
+- **The guard sits in the storage layer too.** `save_document` is reachable from
+  scripts, and a stored `.html` is a live payload however it arrived (§0.3).
+- `<img>` and `<iframe>` cannot send a bearer token. They carry
+  `data-auth-src`, and a MutationObserver in `app.js` swaps in a blob URL — so
+  no caller has to remember to call a hydrator.
+
+### 0.12 Nothing may require a human at the server
+
+`headless=False` was hardcoded in the apply agent, so every automated
+application opened a Chromium window **on the server's desktop**. One argument,
+and the app could never have more than one user — there is no desktop on a
+hosted instance to open it on.
+
+The deeper error is the one worth remembering: the agent's own error text said
+*"check the browser window"*, and that was already impossible **locally**. The
+browser context is torn down before the user is asked anything, so the window
+they were told to check had closed. A feature can be broken for everybody and
+still look like it works, if the person testing it knows what it meant to do.
+
+Rules:
+
+- **Headless is the default and the only supported mode.** `AUTO_APPLY_HEADLESS=false`
+  exists to watch a run while debugging a portal. Nothing in the product may
+  depend on a human being able to see that window.
+- **A mistyped flag never opens one.** Only the explicit off-switches turn
+  headless off; anything else stays headless and logs a warning. It also must
+  not raise at import — a debug flag may not take the server down.
+- **Replace the window with evidence, captured before teardown.** A screenshot
+  and the page's visible form fields, recorded while the page still exists.
+  After `context.close()` there is nothing left to photograph.
+- **Evidence is private.** It is a picture of a page the user was signing into,
+  served only through an authenticated, owner-scoped route (§0.11). The status
+  response says `has_screenshot`, never a path.
+- **A diagnostic may not break what it describes** (§0.8). Every capture step
+  is best-effort; a page that has navigated away costs us the screenshot, not
+  the user's ability to answer.
+- **Stale evidence is worse than none**, because it is believed. The previous
+  run's screenshot is cleared before a new run starts.
+- **Put the branch where a test can reach it.** The decision "does this result
+  need evidence?" lives in `_attach_evidence`, not inline in the browser
+  session — inline, a mutation that disabled it left the whole suite green.
+
+### 0.13 A form answer is a claim — only the profile may make it
+
+§0.9 guarded the CV and cover letter and left the application *form* open. The
+form is where the false claims actually shipped. Measured on the 2026-11-26..28
+runs, all on applications that reached real employers: nationality submitted as
+**British Indian Ocean Territory** (substring "india" ⊂ "indian"), a country as
+**AFGHANISTAN** 13 times, a language level as **A1 – beginner**, a canton as
+**Aargau**, gender as **Female** (`'female'.includes('male')`), a protected-veteran
+declaration on a US EEO form, and an Indian national's nationality answered
+**Swiss**. Every one came from one of two patterns: *click the first option when
+nothing matches*, and *a fixed preference list applied without reading the
+question*. Hardcoded fallbacks also carried one user's date of birth, nationality
+and permit, which any other user would have submitted as their own.
+
+Rules, in `app/services/portal_answers.py`:
+
+- **`targets_for_question()` is the only source of an answer**, and it reads
+  only the profile and the user's saved portal defaults. An unrecognised question
+  or a missing fact returns `None` — the field is left for the LLM step (which
+  sees the whole profile) or the user.
+- **`choose_option()` never picks an option for being first.** Exact, then alias,
+  then whole-token; ambiguous means nothing. Country aliases are exact-only,
+  because nationality adjectives occur inside other countries' names.
+- **An empty required field is the correct failure.** It produces a validation
+  message and an intervention naming it. A wrong value is submitted silently.
+- **Personal facts are never defaulted** — not gender, salutation, nationality,
+  date of birth or permit. `tests/test_portal_answers.py` fails on a hardcoded
+  DOB or a first-option fallback in the apply engine.
+- **A verification mail must name this employer or platform** and must have
+  arrived after the agent submitted; password-reset mails are never
+  verifications. A Swiss Re run opened a Lonza password-reset link.
+- **Passwords never reach the stored log.** A listener on
+  `JobApplication.auto_apply_log` masks them on every write.
+
+---
+
+## 1. Overview
+
+**Career Revolution** is an end-to-end, AI-powered career portal and job search automation platform. It turns static career artifacts (resumes, certificates, cover letters) into an active, intelligent career management system. 
+
+### Core Value Proposition
+- **Automatic Master Profile Building**: Upload your CVs and certificates; AI parses, normalizes, and consolidates your skills, work history, and education.
+- **Precision Job Discovery**: Scrapes 450+ company career pages and portals, scoring relevance directly against your master profile.
+- **1-Click / Automated Applications**: Tailors bespoke CVs and cover letters per job posting and automates browser applications (LinkedIn Easy Apply, Workday, Greenhouse, Lever, SmartRecruiters).
+- **Human-in-the-Loop Intervention**: Gracefully pauses for CAPTCHAs, 2FA, or custom user prompts, resuming seamlessly upon answer submission.
+
+---
+
+## 2. Key UI Tabs & Feature Breakdown
+
+The user interface consists of **7 primary tabs** in the navigation bar:
+
+```
+┌─────────────┬───────────┬────────────┬─────────────────┬─────────────┬──────────┬──────────────────┐
+│  Dashboard  │ Documents │ Job Finder │ Applying Engine │ Job Sources │ LinkedIn │ Social Visibility│
+└─────────────┴───────────┴────────────┴─────────────────┴─────────────┴──────────┴──────────────────┘
+```
+
+---
+
+### 🟢 Tab 1: Dashboard (`#tab-dashboard`)
+The central command hub summarizing profile status, quick controls, preferences, and auto-apply credentials.
+
+* **System Issue Banner** (`#systemIssueBanner`, above the tab content): the app's
+  only channel for "something is wrong" — LLM budget exhausted, capture run
+  failed, job data stale, LinkedIn session invalid. Polled every 60s from
+  `GET /system/issues`, sorted most-severe-first, dismissible per issue but
+  re-raised while the condition holds. See §0.8.
+
+* **Master Career Profile (CV Summary)**: Displays consolidated skills, experience bullet points, education history, contact info, and extracted LinkedIn links.
+* **Profile Completion Bar**: Displays calculated completeness score (0–100%) with alerts highlighting missing attributes (e.g., target salary, location).
+* **Summary Metric Cards**:
+  - **Documents**: Total uploaded & processed files.
+  - **Skills**: Total distinct skills parsed across documents.
+  - **Profile Completion**: % profile score.
+  - **Job Matches**: Count of indexed jobs matching profile criteria.
+* **Job Preferences Panel**:
+  - Target Role / Job Title (e.g. *Senior Product Owner*, *Software Engineer*)
+  - Target Location (e.g. *Basel, Switzerland*)
+  - Job Types (*Permanent*, *Contract / Freelance*)
+  - Work Modes (*On-site*, *Hybrid*, *Remote*)
+  - Experience Level (*Entry*, *Associate*, *Mid-Senior*, *Director*, *Executive*)
+  - Monthly Salary Expectation (in CHF/USD)
+* **Auto-Application Credentials Settings**:
+  - **AI Provider**: fixed, not selectable — **DeepSeek** for all text work,
+    **Gemini** for vision only (§0.6). Any provider dropdown still rendered here
+    is legacy UI pending removal; the backend ignores it.
+  - **LLM budget today**: calls used and refused per provider against the
+    200/day cap, from `GET /system/issues`.
+  - **LinkedIn Credentials**: Encrypted storage of LinkedIn login credentials for Easy Apply.
+  - **Application Email Credentials**: Storage for email accounts created during portal registrations.
+  - **Created Portal Accounts**: Audit log of external job portal accounts registered by the agent.
+
+---
+
+### 📄 Tab 2: Documents (`#tab-documents`)
+Document repository and AI processing manager.
+
+* **Multi-Format Upload**: Drag-and-drop or file selector supporting PDF, DOCX, TXT, and PNG/JPG.
+* **Batch Upload**: Process multiple resumes and certificates simultaneously.
+* **Background AI Analysis**: Automatic extraction of:
+  - Technical & soft skills (categorized by proficiency and confidence level).
+  - Experience history (companies, roles, dates, achievement bullets).
+  - Education & Certifications (institutions, degrees, issue dates).
+  - Contact information & embedded URLs (LinkedIn, GitHub).
+* **Document Management**: View status (`pending`, `processing`, `completed`, `failed`), inspect raw extracted JSON, or delete documents.
+
+---
+
+### 🔍 Tab 3: Job Finder (`#tab-jobs`)
+Precision job search, filtering, and multi-factor relevance scoring.
+
+* **Search & Filters**:
+  - Keyword / Title search
+  - Region filter (e.g., *Basel / Kaiseraugst*, *Zürich*, *Geneva*, *Remote*)
+  - Job Type, Work Mode, Experience Level, and Recency filter (*Last 24h*, *3d*, *7d*, *14d*).
+* **Views**:
+  - **My Matches**: Jobs that passed the eligibility gate (Stage 2), ordered by relevance score (Stage 3).
+  - **Market Discovery**: Full catalog of indexed jobs, unfiltered by profile.
+* **Action Controls** — see §5 for the stage model:
+  - **`Refresh Jobs`**: Stage 1 (ingest from all sources) then Stages 2–3 (align + rank).
+  - **`Target Scoring`**: Re-runs Stages 2–3 only, against the current profile. No crawling.
+  - **`Analyze Alignment (AI Deep Check)`**: Fetches and **persists** the real posting text for
+    top candidates, re-ranks from it, then runs LLM gap analysis. This is the only path that
+    currently enriches descriptions — see the known gaps in §5.
+  - **`Apply`**: Transfers job posting directly to the **Applying Engine**.
+* **Filter semantics**: Job Type / Work Mode / Experience Level are *inferred* attributes and are
+  frequently unknown. Filters are NULL-tolerant — a job is hidden only when it positively does not
+  match, never because it could not be classified.
+
+---
+
+### 🤖 Tab 4: Applying Engine (`#tab-applications`)
+Application lifecycle tracker and Playwright browser automation suite.
+
+* **Application Pipeline**: Status tracking table supporting stages:
+  `Draft` → `Prepared` → `Applying` → `Applied` → `Interviewing` → `Offered`
+* **Manual Add**: Paste any external job URL (e.g., LinkedIn job link) to track and automate manually found positions.
+* **Materials Generator**:
+  - **Tailored CV**: Dynamically generates a customized CV emphasizing skills required for the target job.
+  - **Cover Letter**: Generates a compelling, role-specific cover letter via DeepSeek (§0.6).
+* **Browser Automation Execution**:
+  - Automated form completion via Playwright stealth browser.
+  - Auto-fills candidate info, uploads tailored CV/Cover Letter, and submits application.
+* **Human Intervention Handler**:
+  - Automatically detects CAPTCHAs, email verification codes, or ambiguous form questions.
+  - **The browser is headless** (§0.12), so when the agent stops it captures a
+    full-page screenshot plus the page's URL, title and visible form fields
+    *before* the context closes, and the intervention modal shows them. The
+    user sees what the agent saw, wherever the server is running.
+  - Screenshots are served only by `GET /applications/{id}/intervention/screenshot`,
+    authenticated and owner-scoped — a picture of a page someone was signing
+    into is private data (§0.11).
+  - **Aggregator listings are resolved before any browser starts.** A job-room.ch
+    ad is a listing, not a form: `app/services/job_room.py` reads its public API
+    for the real `applyChannel` and status. A URL is applied at with its ATS
+    re-detected; a withdrawn ad is retired with no browser; an e-mail, phone or
+    postal channel becomes an intervention naming it.
+  - **Auto-apply is a background task** (`auto_apply`), one per user at a time
+    across single and batch runs, because they share one Chromium profile. The
+    request returns 202 with a task id; the status poller reports the outcome.
+    An application is never left `applying`: a crashed worker and a server
+    restart both release it with the reason.
+  - **Resume** starts a new run with the user's answer. A verification code or
+    activation link is used by the email-verification step; a CAPTCHA answer
+    cannot be (a fresh browser gets a fresh CAPTCHA), so CAPTCHA-gated portals
+    must be finished by hand.
+
+---
+
+### 🔗 Tab 5: Job Sources (`#tab-sources`)
+Management of job portals, company career pages, and recruitment feeds.
+
+* **Source Registry**: Catalogs 450+ company portals (Roche, Novartis, UBS, ABB, Logitech, etc.) and job aggregators.
+* **Source Role** (`JobSource.source_role`): every source is stored as `employer`
+  (the employer's own board — where its applications and logins live) or
+  `consolidator` (jobs.ch, job-room.ch, recruiters, LinkedIn — lists other
+  employers' jobs, which must be resolved to the employer's portal before
+  applying). One classifier, `consolidator_resolver.classify_source_role()`,
+  runs on every insert/update via an ORM listener, so no creation path can skip
+  it. Host evidence outranks the typed `source_type`; `government_portal` is
+  split by host (job-room = consolidator, ETH/Federal Administration = employer).
+  No evidence leaves it NULL ("Unclassified"), never a guess. Admins override
+  with `PUT /jobs/sources/{id}/role` (`"auto"` hands it back); `GET
+  /jobs/sources?role=` filters and rejects an unknown role with 400. Backfill:
+  `scripts\classify_source_roles.py` (dry run; `--apply` backs up first).
+* **Maturity & Quality Status**: Categorizes sources into `new` (queued for validation) and `qualified` (verified active).
+* **Source Management**: Enable/disable individual sources, filter by country (*CH*, *DE*, *Global*).
+* **Source Vetting Pipeline**: Trigger visual/browser validation (`/jobs/sources/vet`) to verify structural health and job listing presence.
+
+---
+
+### 💼 Tab 6: LinkedIn Integration (`#tab-linkedin`)
+Authenticated LinkedIn job sourcing plus profile optimization.
+
+* **Session**: Fernet-encrypted credentials, cookie-based session (25-day TTL, auto re-login),
+  30-minute minimum gap between fetches. Playwright + stealth.
+* **Job Fetching** (`POST /linkedin/fetch-jobs`, `/linkedin/search-jobs`):
+  Search keywords, seniority codes (`f_E`) and country are all derived from the profile via
+  `ProfileGovernanceService` + the country resolver — **nothing is hardcoded to Switzerland**.
+  Only LinkedIn `geoId`s verified against live LinkedIn are used (`LINKEDIN_GEO_IDS`);
+  everything else falls back to the `location=` parameter, because a wrong geoId silently
+  returns another country's jobs.
+* **Alignment**: `align_jobs()` runs automatically after every fetch and applies the **same**
+  Stage 2 eligibility and Stage 3 ranking as the Job Finder (§5) — the two surfaces must never
+  disagree about how well a role fits. `GET /linkedin/jobs` returns best-match-first.
+* **URL Detection**: Auto-detects and extracts LinkedIn profile handles from uploaded resumes.
+* **Profile Optimization**: Evaluates profile headline, summary, and experience sections; suggests improvements tailored to target roles.
+* **Status Monitor**: Displays extraction status, profile completeness, and last sync timestamp.
+* **Known gap**: card extraction is selector-fragile; verify against live LinkedIn when
+  fetches return unexpectedly few jobs or empty locations.
+
+---
+
+### 📡 Tab 7: Social Visibility (`#tab-social`)
+Personal branding and professional outreach hub.
+
+* **Content Generation**: Generates industry-focused LinkedIn posts, articles, and video topics to boost candidate authority.
+* **Outreach Strategy**: Suggested networking templates for reaching out to hiring managers and recruiters.
+* **Activity Analytics**: Tracks content engagement and visibility metrics.
+
+---
+
+## 3. Recommended Workflow & Sequence of Use
+
+To maximize results with Career Revolution, follow this **step-by-step operational sequence**:
+
+```mermaid
+flowchart TD
+    Step1["1. Account Setup & Credentials"] --> Step2["2. Document Ingestion"]
+    Step2 --> Step3["3. Profile & Preferences Audit"]
+    Step3 --> Step4["4. Job Discovery & Scoring"]
+    Step4 --> Step5["5. Deep Alignment Analysis"]
+    Step5 --> Step6["6. Application Preparation"]
+    Step6 --> Step7["7. Automated Application & Tracking"]
+```
+
+### Step 1: Account Setup & Credentials Setup
+1. Log in to [http://localhost:8010](http://localhost:8010) (Credentials: `rajeev.sharma@mail.ch` / `SecurePass123`).
+2. Go to **Dashboard** → **Auto-Application Settings**.
+3. AI routing is fixed — DeepSeek for text, Gemini for vision. Nothing to choose.
+4. Save your **LinkedIn Email/Password** and **Application Email** credentials securely (encrypted via Fernet).
+
+### Step 2: Upload Career Documents
+1. Navigate to **Documents** tab.
+2. Click **Upload Document** and upload your latest CVs, certificates, and reference letters.
+3. Wait ~10–15 seconds for background AI analysis to finish parsing skills, experience, and education.
+
+### Step 3: Review Master Profile & Job Preferences
+1. Return to **Dashboard**.
+2. Review the **Master Career Profile** card to ensure skills and experience entries were properly parsed.
+3. Under **Job Preferences**, set your:
+   - Target Job Title (e.g. *Senior Technical Project Manager*)
+   - Target Location (e.g. *Basel, Switzerland*)
+   - Job Types & Work Modes (e.g. *Permanent*, *Hybrid*)
+   - Expected Salary
+4. Click **Save Preferences**.
+
+### Step 4: Run Job Discovery & Relevance Scoring
+1. Go to **Job Finder** tab.
+2. Click **Refresh Jobs** to ingest new postings from all configured sources (Stage 1),
+   then align and rank them against your profile (Stages 2–3).
+3. Click **Target Scoring** to re-run alignment and ranking only, without crawling —
+   use this after changing your profile or preferences.
+4. Switch to **My Matches** to see eligible jobs ordered by relevance score.
+
+> If **My Matches** is empty, check the attribute filters before assuming there are no jobs.
+> `Market Discovery` shows the unfiltered catalog — if it has rows and `My Matches` does not,
+> the cause is the filters or the score floor, not the crawl.
+
+### Step 5: AI Deep Alignment Check (Optional)
+1. Select a high-scoring job posting from **Job Finder**.
+2. Click **Analyze Alignment (AI Deep Check)**.
+3. Review the LLM-generated skill match analysis and tailored advice.
+
+### Step 6: Prepare Application Materials
+1. Click **Apply** on the target job in **Job Finder** (or manually paste a job URL in **Applying Engine**).
+2. Under **Applying Engine**, locate the draft application and click **Prepare Materials**.
+3. Review the auto-generated **Tailored CV** and **Cover Letter**.
+
+### Step 7: Launch Automated Application
+1. Click **Submit Application (Auto-Apply)**.
+2. The agent launches a background Playwright browser session to complete the application form.
+3. If an intervention alert appears (CAPTCHA / verification code), enter the required response in the prompt modal and click **Resume**.
+4. Track application progress through `Applied` → `Interviewing` status.
+
+---
+
+## 4. Technical Commands & Operational Notes
+
+### Starting the Server
+Run the unified start batch script or python entry point:
+```cmd
+:: Method 1: Batch script
+start_career_revolution.bat
+
+:: Method 2: Direct Python launch
+venv\Scripts\python.exe run.py
+```
+* **Frontend & Backend Base URL**: `http://localhost:8010`
+* **Swagger API Docs**: `http://localhost:8010/docs`
+
+### Useful Python CLI Scripts
+- `venv\Scripts\python.exe run_refresh_jobs.py` — Manual execution of job scraping engine.
+- `venv\Scripts\python.exe run_align_jobs.py` — Manual profile-job relevance alignment.
+- `venv\Scripts\python.exe check_state.py` — Check job sources maturity and system health.
+- `venv\Scripts\python.exe run_document_processing.py` — Re-process all pending user documents.
+
+### Weekly Capture Automation
+
+The 7-day freshness model assumes the catalogue is refreshed weekly. A Windows
+Scheduled Task does it, invoking a CLI outside the web process:
+
+```cmd
+:: install (default: Monday 06:00) / inspect / remove / run immediately
+powershell -ExecutionPolicy Bypass -File scripts\register_weekly_capture.ps1
+powershell -ExecutionPolicy Bypass -File scripts\register_weekly_capture.ps1 -Action Status
+powershell -ExecutionPolicy Bypass -File scripts\register_weekly_capture.ps1 -Action RunNow
+powershell -ExecutionPolicy Bypass -File scripts\register_weekly_capture.ps1 -Action Remove
+powershell -ExecutionPolicy Bypass -File scripts\register_weekly_capture.ps1 -DayOfWeek Sunday -Time 22:00
+
+:: run the capture by hand
+venv\Scripts\python.exe scripts\weekly_capture.py
+venv\Scripts\python.exe scripts\weekly_capture.py --dry-run
+```
+
+Task Scheduler rather than an in-process scheduler: an APScheduler inside FastAPI
+dies with the app, and the capture must run whether or not the app is up.
+
+**Exit codes carry the outcome**, because Task Scheduler only surfaces the code:
+
+| Code | Meaning |
+|---|---|
+| 0 | completed |
+| 1 | failed, or every source returned nothing |
+| 2 | skipped — another capture run was already in flight |
+| 3 | misconfigured — no active sources |
+
+**Only one crawl at a time.** A run registers as a `BackgroundTask`, and refuses
+to start if any `weekly_capture` *or* `ingest_jobs` task is pending/running — a
+manual Refresh Jobs from the UI blocks the scheduled run and vice versa. Two
+concurrent crawls would not merely duplicate work: the second stamps
+`last_seen_at` while the first is still deciding which postings are absent, so
+the retirement sweep would see a half-stamped catalogue. A run stuck in
+"running" for over `STALE_RUN_AFTER` (6h) is reaped, so one crashed process
+cannot block the scheduler forever.
+
+Because the run registers as a `BackgroundTask`, it is visible on the Job Finder
+tab exactly like a manual run. Logs rotate at `logs/weekly_capture.log`.
+
+**The server must not reap the scheduler's task.** `reap_orphans()` marks tasks
+left "running" by a restart as failed, and it excludes
+`EXTERNALLY_OWNED_TASK_TYPES`. A server restart says nothing about whether a
+separate process is still working: this was observed marking a live capture
+"Interrupted by a server restart" while it went on to capture another 400
+postings — the row said failed, the banner reported a failure, and the overlap
+guard would then have allowed a second concurrent crawl. Any new externally-run
+task type must be added to that tuple.
+
+**SQLite is now shared by two processes** (the server and this CLI), so the
+engine sets `journal_mode=WAL`, `busy_timeout=30000` and `synchronous=NORMAL`.
+Without those, a capture committing ~1,000 rows while the server reads raises
+"database is locked" and the run dies half-finished.
+
+### Monthly Source Validation
+
+The weekly capture answers *"what is published?"*. This answers a different
+question — *"are our sources still real?"* — and they decay on different
+timescales. Postings turn over weekly; a careers URL changes maybe once a year,
+and when it does the source silently produces nothing while still claiming to be
+qualified.
+
+```cmd
+:: install (default: every 4 weeks, Sunday 05:00) / inspect / remove / run now
+powershell -ExecutionPolicy Bypass -File scripts\register_source_validation.ps1
+powershell -ExecutionPolicy Bypass -File scripts\register_source_validation.ps1 -Action Status
+powershell -ExecutionPolicy Bypass -File scripts\register_source_validation.ps1 -Action RunNow
+powershell -ExecutionPolicy Bypass -File scripts\register_source_validation.ps1 -Country UAE
+
+:: by hand
+venv\Scripts\python.exe scripts\validate_sources.py
+venv\Scripts\python.exe scripts\validate_sources.py --country UAE --dry-run
+```
+
+**`qualified` means demonstrated yield, and nothing else.** It used to be set by
+a vetting step that asked whether a page *looked* like a job board. Measured on
+the live registry, 229 of 231 active sources were marked qualified while **29%**
+had produced a job. A label that reports health it does not have is worse than no
+label, because it stops anyone looking.
+
+Two gates, in `app/services/source_qualification.py`:
+
+| Gate | Question | Effect |
+|---|---|---|
+| 1 — Reachability | Does the registered URL still answer? | Diagnosis only |
+| 6 — Yield | Did it produce jobs inside `YIELD_WINDOW_DAYS` (35)? | **The only gate that may set `qualified`** |
+
+**Yield is checked first, and outranks the probe.** A portal may refuse a bare
+GET from us while the ingestion tier reaches it through an API; evidence of
+actual output beats a synthetic probe. It also keeps a monthly sweep cheap —
+healthy sources are never probed at all.
+
+**Failures are distinguished, because the fixes differ.** Measured across the
+registry: `http_404` 38, `no_yield` 83, `unreachable` 23, `blocked` 14,
+`http_error` 5. A 404 needs a corrected URL — the site is usually fine — while a
+403 needs different headers and a JS shell needs a browser. Collapsing these into
+"broken" sends the fix in the wrong direction, and 404 is the single largest
+cause.
+
+**A non-productive source never keeps `qualified`.** The two-strike rule governs
+how harsh the demotion is (`unproductive` vs `unreachable`), never whether a
+stale label survives. Leaving the label in place on the first strike kept 78 dead
+sources labelled healthy and reported 63% instead of 29% — the defect this whole
+mechanism exists to remove, reintroduced inside its own fix.
+
+**Demotion is a label, never a deletion.** Nothing here deactivates a source;
+turning one off is an operator decision, and an automatic one would silently
+shrink coverage.
+
+Registry health is surfaced at `GET /jobs/sources/health` with a remedy per
+diagnosis, and the banner raises `sources_degraded` below 50%.
+
+#### URL rediscovery — propose, never rewrite
+
+38 of 231 sources returned HTTP 404 while their sites were alive: the path moved,
+the source did not die. `app/services/source_rediscovery.py` walks the site root's
+navigation and a bounded list of well-known paths, then **proposes** a
+replacement.
+
+**Nothing changes `JobSource.url` automatically.** Rediscovery is inference, and
+inference applied silently to a shared registry converts a *diagnosable* dead
+source into an invisible one — nobody would know which of 459 rows had been
+quietly rewritten. A candidate lands in `proposed_url` with its evidence; an
+admin accepts or rejects. Accepting keeps the old URL in `validation_notes` so
+the edit is reversible, and resets the source to `new` — a corrected address is
+not evidence it produces anything, and only yield may set `qualified`.
+
+Candidates are ranked on evidence, in this order of weight: **job links found**
+(primary), a listing-shaped path (`/jobsuche/…` beats `/hayscareer`), a country
+hint, and a listing signal for pages whose results are JS-rendered. Each proposal
+carries a confidence tier from the link count, because a real sweep produced 13
+high, 5 medium and 6 low — and one low-confidence proposal was plainly wrong
+(a US veterans page offered for a Swiss IT source). The tiers exist so obvious
+repairs can be accepted quickly and attention goes where it is needed.
+
+**A repair must not move the source to another country.** Three guards, each
+from an observed bad proposal:
+
+| Guard | Effect | The case that motivated it |
+|---|---|---|
+| Foreign country scope | **suppressed entirely** | A Swiss source was offered the German site (`/de-de/`) |
+| Different registered domain | capped at low confidence | `wittigonia.com` → `wittigonia.net` |
+| Lost country scope | capped at low confidence | `/en-ch/it-jobs` → `/en/careers/veterans-military`, a US veterans page |
+
+Locale segments are read as `language-COUNTRY`, and the **country** half is what
+counts. Reading the language half made `jobcloud.ch/c/de-ch/` look German and
+suppressed the best proposal in a whole sweep — 47 job links on a correct Swiss
+page. `de-ch` is German-language Switzerland.
+
+Measured: **20 proposals for 44 dead sources — 9 high, 4 medium, 7 low**. The
+high tier is unambiguous (ETH Zurich 133 job links, Canton Geneva 70, Jobup 47,
+Hays 28) and the low tier carries an explicit warning naming the doubt.
+
+```
+POST /jobs/sources/rediscover                    admin, background task
+GET  /jobs/sources/proposals                     sorted by confidence
+POST /jobs/sources/{id}/proposal/accept          admin
+POST /jobs/sources/{id}/proposal/reject          admin
+```
+
+### Data Migration Scripts (`scripts/`)
+All migration scripts **default to a dry run** and print a before/after diff.
+Pass `--apply` to commit; a timestamped `.bak` of the DB is taken automatically.
+
+- `scripts\migrate_source_countries.py` — Canonicalise `JobSource.country` via the country resolver.
+- `scripts\backfill_job_metadata.py` — Re-derive `job_type` / `work_mode` / `experience_level` from posting text.
+- `scripts\refine_jobs.py` — Stage 1c over the whole catalogue: seniority, workload, city and decision keywords, each with its provenance. Fetches nothing. `--no-assume` writes evidence only.
+- `scripts\promote_owner_to_admin.py` — Grant admin to the instance owner (`--revoke ID` to reverse).
+
+---
+
+## 5. Job Finder Pipeline — Architecture
+
+The Job Finder runs as **four distinct stages**. Keeping them separate is a
+design requirement, not an implementation detail — collapsing them is what
+produced most of the historical defects.
+
+```mermaid
+flowchart LR
+    S1["Stage 1 - CAPTURE<br/>what is published?<br/>text + date + open?"]
+    S2["Stage 2 - SWEEP<br/>what has gone?<br/>retire withdrawn"]
+    S3["Stage 3 - ELIGIBILITY<br/>is this a candidate<br/>for this person?"]
+    S4["Stage 4 - ALIGNMENT<br/>how well does it fit?<br/>0-100"]
+    UI["Display<br/>eligible, ordered by fit"]
+    S1 --> S2 --> S3 --> S4 --> UI
+```
+
+| Stage | Entry point | Writes | Question it answers |
+|---|---|---|---|
+| 1 — Capture | `POST /jobs/refresh-async` → `JobFinderAgent.ingest_jobs(country)` | `JobOpportunity` (shared, `user_id=None`) | What is published in this market, in full? |
+| 1b — Detail | `JobFinderAgent._capture_posting_details()` → `PostingCaptureService` | `description`, `posted_at`, `date_confidence`, `company`, `job_type`, `work_mode`, `experience_level`, `salary_range`, closure state | What does this posting actually say? |
+| 1c — Refine | `JobFinderAgent._capture_posting_details()` → `job_refinement.refine()`; re-runnable via `scripts/refine_jobs.py` | `experience_level`, `employment_type`, `workload_pct`, `city`, `decision_keywords`, `field_provenance` | What does the posting *imply*? |
+| 2 — Sweep | `job_retirement.sweep_absent_jobs()` | `absence_strikes`, `is_live`, `closed_reason`, `closed_at` | What has been withdrawn? |
+| 3 — Eligibility | `JobFinderAgent._evaluate_eligibility()` | `JobMatch.is_eligible` + `eligibility_reason` | Is this job a candidate at all? |
+| 4 — Alignment | `JobFinderAgent._calculate_alignment_score()` | `JobMatch.alignment_score` | How well does it fit this profile? |
+
+Stages 3 and 4 run inside `POST /jobs/align` (and `POST /jobs/score`).
+`GET /jobs/search?filter_type=recommended` reads the result: eligible rows above
+`ALIGNMENT_SCORE_FLOOR`, ordered by score.
+
+### Alignment means profile fit, and nothing else
+
+The score is called `alignment_score` because that is what it measures. As
+`relevance_score` ("relevant to whom?") it accumulated three meanings, and a
+stored `0` could mean any of them:
+
+| Was `0` because | Root cause |
+|---|---|
+| we judged it a poor fit | legitimate — but indistinguishable from the others |
+| it is not a candidate at all | `... if eligible else 0` at **five** call sites |
+| it was never scored | the 90-day alignment window excluded it forever |
+
+All three are fixed:
+
+- **Eligibility never touches the score.** Every job is scored, eligible or not.
+  The verdict lives in `is_eligible` + `eligibility_reason`. Suppressing the
+  score added nothing and destroyed information — an ineligible role with a high
+  alignment score tells you something about your scorer.
+- **`0` is now unreachable.** The scorer floors at `BASE_SCORE`, so a real
+  assessment cannot produce 0. Do not add a `return 0` path.
+- **`NULL` is the only way to say "not scored"**, and the column is nullable so
+  it can.
+- **There is no age window.** Alignment scores every `is_live == True` job.
+  Freshness belongs to Stage 1 (which records `posted_at`) and Stage 2 (which
+  retires withdrawn postings); bounding alignment by age solved nothing and
+  stranded 679 rows beyond reach.
+
+`JobOpportunity` carries **no score at all**. It is a market fact shared by every
+user, so per-user relevance has no meaning on it.
+
+### Capture is not enrichment
+
+Stage 1 records **what is published**, which includes the body text, the real
+publication date, and whether applications are still open. All three come from
+**one** fetch per posting (§0.5).
+
+This was previously wrong in a way that invalidated the whole ranking.
+`SearchResult` had no field able to carry a description, so `ingest_jobs` stored
+the search *snippet* instead. Measured on a real 1,528-job database:
+
+- 93% of jobs had under 200 characters of "description"
+- 96% had no `posted_at`
+- jobs **with** real text averaged 64.0; jobs **without** averaged 12.1
+
+With a visibility floor of 50, that meant the score was reporting our own fetch
+coverage rather than anyone's job fit. Fixing capture moved description coverage
+from 8% to 77% and "My Matches" from 85 to 447.
+
+**Alignment means profile fit and nothing else.** It is not a measure of data
+quality, not a proxy for freshness, and not an eligibility gate.
+
+### Inferred attributes are re-derived from the body, and only ever filled in
+
+`_detect_job_metadata()` runs during Stage 1, when all we hold is a listing
+teaser — and a teaser almost never says whether a role is hybrid or permanent.
+The real body arrives in Stage 1b minutes later, and for a long time nothing
+re-read it. Measured: 85% of live jobs carried a real posting body while
+`work_mode` was populated on **2.7%** of them and `job_type` on 5.1%. We had
+already paid to fetch the answer and discarded it (§0.5).
+
+Capture now re-derives those attributes, plus `salary_range` via
+`app/services/job_structure.py`, from the text it just fetched — one fetch, every
+field it supports.
+
+**Fill-only, never overwrite.** A value already set came from evidence too, and
+a body that happens not to repeat it is not evidence against it (§5 invariant 2).
+`scripts/backfill_job_metadata.py` follows the same rule; it is no longer allowed
+to clear a value, only to fill a NULL.
+
+**Pay extraction is deterministic and model-free.** A salary line is a number
+next to a currency, not a judgement, and paying a model to read one is the waste
+§0.6 exists to prevent. It is also guarded hard in both directions, because a
+*wrong* salary is worse than none — the user filters on it and never sees what it
+hid. A figure counts as pay only with an explicit currency **and** a salary word
+nearby, and not when a disqualifier is in range: headcount, revenue, a founding
+year, a referral bounty. Non-annual units are labelled (`/ month`, `/ day`), since
+a monthly 2,200 in the same column as an annual 120,000 is not comparable.
+
+`skills_required` is deliberately left empty. Deciding that "led the Azure
+migration" evidences Azure is a semantic judgement, and a hand-written vocabulary
+would bake in exactly the brittleness the semantic-matching work exists to remove.
+The Inspect view says so per job rather than showing a blank that could mean
+either thing.
+
+### The posting is not the page it arrived on
+
+Capture stores whatever readable text a page yields, which on many sites means
+the cookie banner, the navigation, the footer and a "similar jobs" sidebar. The
+catalogue's most common decision keywords were `provider, discovered, cookie,
+switzerland, opens, consent, analytics, google, linkedin` — page furniture,
+ranked above anything about the roles.
+
+It is not inert. The sidebar donated another job's Pensum and contract type, and
+the same sidebar had three unrelated postings sharing one salary figure. Cleaning
+*reduced* `city` from 992 to 928 and `workload_pct` from 1,125 to 1,089 — those
+were false, recorded as `observed` because a sidebar states things as
+confidently as a posting does.
+
+**Repetition is the discriminator, not a blocklist.** A phrase list needs a new
+entry per site, per language, forever, and rots silently. Text appearing verbatim
+across many postings is by definition not specific to any of them — a corpus
+statistic, exactly like the IDF weighting for keywords, and it works in German
+and French without being told they exist. Two passes: catalogue-wide catches text
+shared across sites; **per-source** catches each site's own template, which is
+most of it ("Discovered via Michael Page IT" is 100% of that source and 1.5% of
+the catalogue).
+
+**Length is not a discriminator, and treating it as one protected the worst
+offenders** — a 1,259-character cookie block on 22 postings, a 2,098-character
+nav menu on 22 more. `MIN_KEEP_RATIO` handles the one case length was standing in
+for: a 1,848-character body shared by 25 near-identical postings from one
+employer, where removal would gut the posting and is refused outright.
+
+**Split on sentences, not lines.** Captured text contains **zero newlines** —
+capture flattens the page — so a line-based splitter saw each posting as one
+unique line, removed 1.6% of the corpus and changed no keyword at all.
+
+**The clean text is stored alongside the raw, never over it.** Capture owns
+`description`; refinement owns `description_clean` and `boilerplate_pct`.
+Cleaning is inference, and destructive inference over the primary alignment
+signal cannot be undone if the cleaner is wrong. Scoring and eligibility read
+`JobFinderAgent._scoring_text()`, which prefers the clean text and falls back to
+raw for a posting captured before corpus statistics existed.
+
+Result: **1,732,506 characters removed, 17.7% of the corpus.**
+
+### Filling a blank is allowed only with its provenance attached
+
+Stage 1c derives what the body implies but never states. That is useful and it
+is dangerous, and the danger has already shipped once: the detector used to
+default to Permanent / Hybrid / Mid-Senior whenever the text was silent, and
+**791 of 800 rows came out "Hybrid"** — invented values the UI filtered on as
+fact. Refusing to fill anything is the opposite failure: a user asking for
+permanent roles saw 29% of the catalogue.
+
+So every derived value records **how we know it**, in
+`JobOpportunity.field_provenance`:
+
+| | Meaning |
+|---|---|
+| `observed` | the posting states it |
+| `inferred` | derived from other evidence *in this posting* |
+| `assumed` | a market default, with no evidence in this posting at all |
+
+**An `assumed` value may inform display and may never narrow a result set.**
+`GET /jobs/search` treats it exactly like NULL, via `_not_asserted()`. That is
+not a nicety: refinement fills 1,805 of 2,583 silent postings with "Permanent",
+and a filter that believed them dropped a Contract search from 2,037 results to
+245 — 1,792 jobs hidden behind a value nobody observed. The Inspect view shows
+the badge, so "Permanent (assumed — the posting does not say)" is legible rather
+than a confident lie, and `derived_filled` excludes assumptions so the quality
+figure cannot flatter itself.
+
+**Refinement is re-runnable and fetches nothing.** Bodies are captured once and
+stored (§0.5), so a parser improvement sweeps 2,583 jobs in seconds instead of
+re-crawling for hours. `apply_refinement()` upgrades a field only with strictly
+better evidence, so a re-run can replace an assumption with a fact but never the
+reverse.
+
+**Three axes that were being conflated.** `job_type` is permanent vs contract;
+`employment_type` is full- vs part-time; `work_mode` is remote/hybrid/on-site.
+Swiss postings state a workload (`Pensum`, "80-100%") far more often than a
+contract type — 44% against 30% — and that is what `workload_pct` records. The
+band's *top* decides the type: an 80-100% role can be done full-time, and
+calling it part-time would hide it from anyone filtering for full-time work.
+
+**What refinement cannot reach, and why it matters.** Using every available
+route — title, a years-of-experience requirement, and the salary band —
+`experience_level` reaches **36.6%**. 63.4% of postings carry no seniority
+evidence of any kind. That ceiling is a property of what employers publish, not
+of the parser, and it is the argument for scoring that normalises over the
+signals actually present rather than assuming a fixed denominator.
+
+**`decision_keywords` is scored by rarity, not frequency.** A term common in
+*this* posting and uncommon across the catalogue discriminates; a term on every
+posting does not. Frequency alone returned "their", "through", "einem" and
+"sowie" alongside the real signal. A document-frequency cut removes those in
+every language at once, which a hand-written stopword list could never keep up
+with — and this is a stopgap with a named successor in BM25 over FTS5.
+
+### Retirement is inference, so it is guarded
+
+Absence from a crawl is **weak evidence**. A source that times out, rate-limits
+us, or silently changes its HTML returns zero results — and the naive reading of
+that closes an entire employer's catalogue in one pass. Four guards, in
+`app/services/job_retirement.py`:
+
+1. **Per-source gating** — only jobs from a source that crawled *successfully*
+   this run are considered.
+2. **A zero-result crawl is not a success.** We cannot distinguish "this board is
+   empty today" from "our selectors broke". Jobs on a genuinely emptied board
+   still retire, but via the liveness path, which needs positive evidence from
+   the posting page itself.
+3. **Two strikes** (`ABSENCE_STRIKES_TO_RETIRE`), and strikes must be
+   *consecutive* — being seen resets the counter.
+4. **Applied-to jobs are never retired.** They are the user's history and stay
+   referenced by `job_applications`.
+
+Nothing is deleted. Retirement sets `is_live = False` with `closed_reason` and
+`closed_at`, and `revive_reappeared_job()` reverses it automatically if the
+posting returns — but only for absence. A job closed because its page positively
+said applications were closed stays closed: a stale listing index is weaker
+evidence than the posting's own words.
+
+### Freshness has three timestamps, and they are not interchangeable
+
+| Column | Meaning |
+|---|---|
+| `posted_at` | When the employer published it. **Only** ever set from a real source signal. |
+| `first_seen_at` | When we first crawled it. |
+| `last_seen_at` | The most recent capture run in which it was still on its source. |
+
+The "Posted Within" filter and the default ordering both use
+`COALESCE(posted_at, first_seen_at)` via `_effective_posted_at()`, so "newest
+first" and "posted in the last N days" cannot disagree about a job's age.
+
+`date_confidence` records which of the first two an age is based on: `exact` when
+`posted_at` came from the source, `estimated` when it falls back to crawl time.
+Crawl time is a *conservative* stand-in — it can make a posting look younger than
+it is (everything looks new on a source's first crawl) but never older. That is
+acceptable only as long as the UI never presents an estimate as a fact.
+
+### The alignment score is explainable, and title-led
+
+`explain_alignment_score()` owns the rules; `_calculate_alignment_score()` is a
+thin wrapper returning its `score`. One implementation, because an explanation
+that can drift from the number it explains is worse than none — it is trusted.
+
+**A title carries two independent facts: discipline and seniority.** Matching
+them separately is what lets "IT Infrastructure Director" match an "IT Director"
+target while "Creative Director" does not. Matching the target as a contiguous
+phrase — the previous behaviour — fired on **1 job in 1,919**, because real
+postings say "Director of IT", "Head of Information Technology" or "Chief
+Technology Officer". The most heavily weighted signal contributed nothing.
+
+**Corroborating signals are scaled by title confidence**, in three bands:
+
+| Title evidence | Factor | Ceiling |
+|---|---|---|
+| exact phrase, or discipline + seniority | 1.0 | 98 |
+| discipline only (right field, wrong level) | 0.75 | ~85 |
+| none | 0.5 | 70 |
+
+Measured before this: "HR manager", "Junior communications manager" and
+"Strategy consultant" all scored **98** against an IT Director target, tying with
+real matches. The arithmetic made it inevitable — base (25) plus location, skills
+and description (15+20+25) reaches exactly 100, so the title was not *necessary*
+to max out. Generic overlap is corroborating evidence, not primary evidence.
+
+Scaling rather than a flat ceiling: a ceiling was tried first and collapsed 1,150
+jobs onto exactly 55, destroying every distinction among them.
+
+**Validate against labels, not intuition.** `scripts/rate_jobs.py` exports a
+sample stratified across the whole score range — not the top N, because a
+matcher's expensive failures are the good jobs it buried, which nobody ever sees
+— and reports the AUC separation between good and bad once rated.
+
+### Invariants
+
+These are load-bearing. Violating one produces a silently empty or wrong result
+set rather than an error — the failure mode is always a blank screen.
+
+1. **Country is canonical or nothing.**
+   Every country value must pass through `app/services/country_resolver.py`.
+   `normalize_country()` returns a name from `SUPPORTED_COUNTRIES` or `None` —
+   never free text. `JobSource.country` is a join key for every country-scoped
+   query; one unrecognised value there hides the entire source registry.
+   Resolution order on a profile: `desired_location` → `location` → default.
+   Never parse a country out of a postal address by string slicing.
+
+2. **Unknown ≠ known-not-matching.**
+   Inferred attributes (`job_type`, `work_mode`, `experience_level`) are `None`
+   when the text gives no evidence. Never substitute a plausible default.
+   Query filters on these columns must be NULL-tolerant — exclude a row only
+   when we positively know it does not match.
+
+3. **Reject only on positive evidence.**
+   Stage 2 rejects a job when it *is* something disqualifying (unrelated
+   domain, hands-on role for a leadership target). Never reject for the absence
+   of an expected signal — "no English IT keyword found" is not evidence.
+
+4. **Keyword matching is whole-token.**
+   Use `JobFinderAgent._kw_hit()`, never `substring in text`. `"cto"` is a
+   substring of `"director"`; `"intern"` of `"international"`.
+
+5. **Seniority comes from the title.**
+   Descriptions say "reports to the CTO" and "graduates welcome"; neither
+   describes the advertised role's level.
+
+6. **The employer is not the source.**
+   `SearchResult.company` is a first-class field. A portal or recruiter scrape
+   that cannot determine the employer leaves it `None` — it must not fall back
+   to the source name.
+
+7. **One freshness window.**
+   Both align and score read `JOB_ALIGNMENT_WINDOW_DAYS` from `app/config.py`.
+   Never hardcode a day count in either path.
+
+8. **A snippet is never a description.**
+   `SearchResult.snippet` is a listing teaser; `description` is posting body
+   text. Storing the former in the latter is what made 93% of the catalogue
+   unscoreable while every row still looked populated. A source that gives no
+   body leaves `description` empty and the posting is queued for capture.
+
+9. **An empty result must explain itself.**
+   `GET /jobs/search` returns `empty_reason` whenever `total == 0`, naming the
+   most likely cause in the order the user can act on: keyword, then region,
+   then attribute filters, then the score threshold. A bare zero cannot
+   distinguish a quiet market from a broken filter from a crawl that never ran.
+
+10. **`posted_at` is only ever a real source signal.**
+   Never a guess, never a substituted crawl time. When the source is silent,
+   `posted_at` stays NULL and `date_confidence` is `estimated`. The UI must
+   distinguish "Posted 3d ago" from "Seen 3d ago".
+
+11. **Absence is not death; only positive evidence closes a job.**
+    Retirement requires a *successful* crawl of that job's source, two
+    consecutive misses, and it never touches applied-to jobs. A source that
+    returned zero results did not crawl successfully. Timeouts and 403s are
+    UNKNOWN, forever.
+
+12. **One rule, one implementation.**
+    Closure rules live in `job_liveness.verdict_from_response()` and are called
+    by both the liveness sweep and posting capture. Two copies of a rule drift,
+    and then two surfaces disagree about the same job.
+
+13. **Every LLM call passes the budget guard, and no loop may ignore `llm_refused` or lack a stuck-state break.**
+    No code path may call a model without going through `LLMBridge`, and
+    therefore `llm_budget.check_and_reserve()`. Text is DeepSeek, vision is
+    Gemini, and an unrecognised provider raises rather than falling back.
+    Any multi-step agent or probe loop must break after at most 2–3 identical
+    consecutive page states, handle every `PageState` branch (including `OVERLAY`),
+    and stop immediately on `llm_refused: True` without escalating to vision (§0.7).
+
+18. **A platform is identified by its host, never by a substring of the URL.**
+   `"jobs.ch" in url` matched `ictjobs.ch`; job-room hands out jobup.ch links
+   carrying `utm_source=job-room.ch`. Normalise a scheme-less URL before
+   reading its host — 38% of job-room's `formUrl` values have none. Same
+   principle as invariant 4 for keywords.
+
+17. **No automation requires a human at the server.**
+   The apply browser is headless; `headless=False` must never be hardcoded
+   again. When an agent stops, it captures what it was looking at before the
+   context closes and the user sees it in the app. See §0.12.
+
+16. **An endpoint names the fields it accepts; a request body never does.**
+   No `setattr` loop over a client-supplied dict. `PATCH /applications/{id}`
+   takes a model with `extra="forbid"`, so an unaccepted field is a 422 that
+   names it. Ownership (`user_id`), row identity, audit timestamps and any
+   path the server later reads (`cv_path`, `cl_path`,
+   `profile_picture_url`) are never settable from a body — and neither is
+   `grounding_flags`, or the §0.9 gate has an off-switch in the browser.
+
+15. **No private file is reachable without an ownership check.**
+   `uploads/` must never be mounted as `StaticFiles`; a test asserts on the
+   app's own route table so the line cannot return under another name. Both
+   the extension and the content of an upload are validated before it is
+   stored, and the type it is served as comes from `upload_validation.ALLOWED`
+   rather than from the uploader. See §0.11.
+
+14. **LinkedIn shares the finder's brain.**
+   `LinkedInBrowserService.align_jobs()` calls the same `_evaluate_eligibility`
+   and `_calculate_heuristic_score`. The two surfaces must never disagree about
+   how well a role fits. Search parameters (keywords, seniority, country) come
+   from `ProfileGovernanceService` + the country resolver — nothing is
+   hardcoded to Switzerland.
+   **Alignment fetches nothing and retires nothing** — liveness belongs to
+   capture and Stage 2. `align_jobs()` once did both, and reported jobs as
+   scored that it had skipped (REG-1).
+
+### Known gaps (not yet fixed)
+
+> Recorded deliberately per §0.3 — accepted decisions, not oversights.
+> **The live backlog is [PENDING_ACTIONS.md](PENDING_ACTIONS.md)**; this section
+> keeps only the architectural ones. Anything fixed moves out of here rather
+> than lingering as a false warning.
+
+- **The generator's soft-skill bucket is always empty.** `strengths` reads
+  `category == 'soft'`, and nothing in the codebase writes that category, so the
+  writer is told the candidate has no soft strengths. The assembler now surfaces
+  whatever exists rather than inventing a category, but the producer side is
+  still missing. *(PD9)*
+- **The alignment scorer over-credits title tokens.** "Creative director"
+  scores 98 against an "IT Director" target and "Intern - Technology Consulting"
+  scores 85. Stage 3 eligibility correctly rejects both, so the user never sees
+  them — but it means the score is a weaker signal than its precision suggests,
+  and it leans on eligibility to catch its mistakes. Now visible because
+  ineligible rows keep their scores.
+- **Only 275 of 1,166 live jobs have a real `posted_at`.** Many sites (LinkedIn
+  especially) hide `datePosted` from unauthenticated fetches, so ~76% of ages are
+  `estimated` from crawl time. The filter handles this honestly via
+  `COALESCE`, but it caps how precise the weekly 7-day model can be. *(D5)*
+- **`/admin/sources/sync-schedule` is still a stub.** It records a frequency
+  preference that nothing reads. It now says so explicitly in its response, but
+  the endpoint should be removed or wired to the real Scheduled Task. *(A3)*
+- **`_detect_location` falls back to the crawl country**, so 90% of jobs are
+  located "Switzerland" and region filtering barely works. *(D2)*
+- **Captured text carries boilerplate.** The `_readable_text` fallback pulls in
+  cookie banners and navigation on some sites, which wastes prompt tokens and
+  feeds noise to scoring. *(D1)*
+- **`SECRET_KEY` has two sources of truth.** `auth.py` reads `os.getenv` at
+  import and ignores `settings.secret_key`, falling back to the dev default
+  committed in the repo. *(X1)*
+- Long crawls now run in a background task with progress
+  (`/jobs/refresh-async`, `/tasks/{id}`), and liveness re-validation, enrichment
+  and `posted_at` all exist — these were listed as gaps in v1.0 and are done.
+
+## 6. Testing
+
+```cmd
+venv\Scripts\python.exe -m pytest tests\ -q
+```
+
+**719 tests** across twenty-two suites (710 passing; the 7 failures are recorded as REG-2 in PENDING_ACTIONS.md and predate this count):
+
+| Suite | Tests | Covers |
+|---|---|---|
+| `test_workflow_linkedin_to_apply.py` | 83 | LinkedIn fetch → prepare CV/CL → auto-apply → confirmation; LLM bridge routing |
+| `test_job_finder_pipeline.py` | 92 | Country resolution, metadata detection, eligibility vs alignment, no-age-window, search filters, LinkedIn alignment, routing |
+| `test_llm_no_leaks.py` | 18 | Structural: no provider SDK outside the bridge, every entry point metered, vision routes to Gemini |
+| `test_weekly_capture.py` | 17 | Overlap guard, stale-run reaping, exit codes, task visibility, WAL config |
+| `test_claim_grounding.py` | 33 | Full-profile assembly, ungrounded credentials, acronym re-expansion, false-positive avoidance, end-to-end gate |
+| `test_profile_change.py` | 14 | Stale marking, debounce, no-concurrency, endpoint hooks, document skill categorisation |
+| `test_source_qualification.py` | 25 | Yield-not-appearance, stale-label bug, two strikes, diagnosis mapping, country-agnostic sweep |
+| `test_source_rediscovery.py` | 46 | Propose-never-rewrite, candidate ranking, link counting, dedup, sweep scope |
+| `test_job_liveness.py` | 53 | Closure tiers 0-4, two-strike retirement, UNKNOWN never means dead |
+| `test_llm_governance.py` | 27 | Closed provider set, daily cap, loop detection, issue registry, banner endpoint |
+| `test_posting_capture.py` | 25 | Snippet-is-not-a-description, API payloads kept, date confidence, capture persistence |
+| `test_background_tasks.py` | 22 | Task lifecycle, progress, failure recording |
+| `test_text_boilerplate.py` | 13 | Repetition-not-blocklist, per-source templates, refuses to gut a posting, sentence splitting |
+| `test_job_refinement.py` | 32 | Provenance ranking, assumptions never filter, Pensum axes, city scoping, IDF keywords |
+| `test_job_structure.py` | 25 | Salary extraction guards, date/revenue/bounty false positives, capture re-derivation is fill-only |
+| `test_job_retirement.py` | 14 | Per-source gating, two strikes, applied-job protection, revive |
+| `test_job_room.py` | 40 | job-room ads resolve to their real channel; API status drives liveness; ATS detection is by host |
+| `test_auto_apply_background.py` | 23 | Apply is a background task; one apply browser per user; nothing left stuck in `applying`; resume relaunches with the answer; the suite cannot reach production |
+| `test_headless_autoapply.py` | 32 | Headless by default, intervention evidence captured before teardown, screenshot authenticated and owner-scoped |
+| `test_mass_assignment.py` | 17 | No column is writable from a request body unless the endpoint names it; the grounding gate has no client off-switch |
+| `test_upload_security.py` | 33 | No static mount, ownership on every file route, extension/magic-byte/size gates, filename sanitisation |
+| `test_applying_engine.py` | 5 | Application preparation |
+
+`tests/test_e2e_pipeline.py` reports **2 errors under pytest and always has** —
+it is a manual script whose functions take positional args (`user_id`, `app_id`)
+that pytest tries to resolve as fixtures. Not a regression.
+
+### Conventions
+
+- **Test the defect, not the function.** Every test in the job finder suite pins
+  a bug that actually shipped. Name it after the wrong behaviour
+  (`test_director_is_not_read_as_executive`) and state the production symptom in
+  the docstring, so a future reader knows what breaks if it fails.
+- **A green suite proves nothing until a mutation proves it can fail.** Before
+  claiming a fix is validated, revert the fix and confirm the matching test
+  fails. Passing on first write is a reason for suspicion, not confidence.
+- **Verify the mutation actually applied.** A silently failed string replacement
+  reports a passing run and looks like a coverage gap. Assert the anchor was
+  found before trusting the result.
+- **Coverage is not implied by a passing suite.** Before citing tests as
+  validation of a change, grep the suite for the symbols you touched. A suite
+  that does not import your code cannot validate it.
+- **The suite must not reach production, and `conftest.py` seals the doors it
+  has used.** `task_runner.launch()` and `reap_orphans()` open their own
+  `SessionLocal` (the real DB); `_run_playwright_in_thread` drives a real
+  browser; and test user #1 shares the owner's id, so relative writes under
+  `uploads/1/` land in the owner's folder. All three happened. Any new helper
+  that opens its own session, starts a browser, or writes files gets a seal —
+  and a patch must target the name the code under test *actually looks up*
+  (`app.main.AutoApplyAgent`, not `agents.auto_apply_agent.AutoApplyAgent`).
+- Never `importlib.reload()` a settings module in a test: it replaces the
+  shared object and makes unrelated tests order-dependent.
+- Fixtures live in `tests/conftest.py` (`db`, `test_user`, `client`,
+  `auth_headers`, `job_source`, `job_opportunity`). `pytest.ini` sets
+  `asyncio_mode = auto`.
+
+---
+*Created for user pair-programming and developer reference.*

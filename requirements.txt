@@ -47,6 +47,5 @@ playwright>=1.40.0               # Browser automation for Auto-Apply Agent
 playwright-stealth>=2.0.2        # Mask automation fingerprints
 cryptography>=41.0.0             # Fernet symmetric encryption for credential storage
 
-# Note: After installing, run: playwright install chromium
-# Note: Some agents use simulated data for demonstration
-# Real API keys would be needed for production usejinja2
+jinja2>=3.1.2                    # Templating engine for PDF and document rendering
+# Real API keys would be needed for production use

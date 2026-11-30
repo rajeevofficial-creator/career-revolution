@@ -41,9 +41,12 @@ class JobSourcingAgent:
 
         location = country
 
-        # Check if we already have sources and when they were last checked
+        # Check if we already have sources and when they were last checked.
+        # Keyed on `country` (canonical, the join key used by ingestion and
+        # search) rather than `location_focus`, which is free text and may hold
+        # a finer-grained value like "Basel, Switzerland".
         existing_sources = self.db.query(JobSource).filter(
-            JobSource.location_focus == location
+            JobSource.country == location
         ).all()
 
         needs_update = force_update or not existing_sources

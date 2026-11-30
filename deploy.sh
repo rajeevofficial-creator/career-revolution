@@ -11,7 +11,7 @@
 
 ORACLE_IP="${1:?Usage: bash deploy.sh YOUR_ORACLE_IP}"
 ORACLE_USER="ubuntu"
-SSH_KEY="$HOME/.ssh/oracle_key"
+SSH_KEY="$HOME/.ssh/ssh-key-2026-04-11.key"
 REMOTE_DIR="/opt/career-revolution"
 APP_NAME="career-revolution"
 

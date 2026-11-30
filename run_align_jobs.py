@@ -1,5 +1,7 @@
 """Run Phase 2 — align ingested jobs to user profile."""
-import asyncio, logging, sys
+import logging, os, sys
+
+os.environ["SKIP_AUTO_MIGRATE"] = "1"
 
 logging.basicConfig(
     level=logging.INFO,
@@ -10,7 +12,7 @@ logging.basicConfig(
     ]
 )
 
-async def main():
+def main():
     from app.models.database import SessionLocal
     from agents.job_search_agent.job_finder_agent import JobFinderAgent
 
@@ -21,7 +23,15 @@ async def main():
         print("Phase 2 — Align Jobs to User (user_id=1)")
         print("="*60 + "\n")
 
-        result = await agent.align_jobs_to_user(user_id=1, deep_check=False)
+        import asyncio
+        result = agent.score_jobs_for_user(user_id=1)
+        if hasattr(result, "__await__"):
+            # Run coroutine without ProactorEventLoop IOCP hang
+            coro = result
+            try:
+                coro.send(None)
+            except StopIteration as stop:
+                result = stop.value
 
         print("\n" + "="*60)
         print("ALIGNMENT RESULT:")
@@ -32,4 +42,4 @@ async def main():
         db.close()
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    main()

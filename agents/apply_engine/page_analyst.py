@@ -59,6 +59,8 @@ class PageAnalysis:
         self.fields: List[Dict[str, Any]] = fields                # full DOM field list
         self.reasoning: str = raw.get("reasoning", "")
         self._raw = raw
+        self.raw = raw
+        self.llm_refused: bool = bool(raw.get("llm_refused"))
 
     @property
     def is_form(self) -> bool:
@@ -66,6 +68,8 @@ class PageAnalysis:
 
     @property
     def needs_vision(self) -> bool:
+        if self.llm_refused:
+            return False
         return self.confidence < 60
 
     def __repr__(self) -> str:
@@ -95,6 +99,10 @@ Classify the page and return ONLY valid JSON:
   "apply_button_id": "data-cr-id number as string, or null if not visible",
   "reasoning": "one sentence"
 }}
+
+IMPORTANT:
+- Only classify as "login" if there is an actual password input or sign-in credentials form on the page.
+- If the page has candidate profile fields, resume/cover-letter upload, address, work experience, education, or job-specific questions (even if the URL contains 'career_ns=job_application'), classify as "form_step"!
 """
 
 _VISION_CLASSIFY_PROMPT = """
@@ -151,6 +159,63 @@ class PageAnalyst(BaseAgent):
 
         # Step 1: free DOM extraction — labels elements as side-effect
         fields = await self.extract_dom_fields(page)
+
+        # Deterministic override for SAP SuccessFactors / Workday application forms:
+        # When an accordion form (`career_ns=job_application` or `Expand all sections`) is loaded,
+        # check first whether it is actually showing a Sign-In or Create-Account gate!
+        try:
+            sf_override = await page.evaluate(
+                """() => {
+                    const vis = (el) => el && el.offsetParent !== null && el.getBoundingClientRect().height > 0;
+                    const ns = document.getElementById('career_ns');
+                    const isSf = (ns && ns.value === 'job_application') || Boolean(document.querySelector('[id$="_expandAllSections"], a.expandCollapseTxt, span[id$="_submitBtn"]'));
+                    if (isSf) {
+                        const pwInputs = Array.from(document.querySelectorAll('input[type="password"]')).filter(vis);
+                        const hasSubmitForm = vis(document.querySelector('[id$="_expandAllSections"], a.expandCollapseTxt, span[id$="_submitBtn"]'));
+                        if (!hasSubmitForm && pwInputs.length > 0) {
+                            const createBtn = document.querySelector('#fbclc_createAccountButton, button[id*="createAccount" i], input[id*="createAccount" i]');
+                            if (vis(createBtn) || pwInputs.length >= 2) return {ats: 'successfactors', state: 'register', label: 'Create Account'};
+                            return {ats: 'successfactors', state: 'login', label: 'Sign In'};
+                        }
+                        return {ats: 'successfactors', state: 'form_step', label: 'Candidate Application Profile'};
+                    }
+                    if (location.hostname.includes('myworkdayjobs.com')) {
+                        const createBtn = document.querySelector('[data-automation-id="createAccountSubmitButton"]');
+                        const signInBtn = document.querySelector('[data-automation-id="signInSubmitButton"]');
+                        const nextBtn = document.querySelector('[data-automation-id="bottom-navigation-next-button"]');
+                        const advBtn = document.querySelector('[data-automation-id="adventureButton"], [data-automation-id="applyManually"]');
+                        const stepHdr = document.querySelector('h2, [data-automation-id="progressBarActiveStep"]');
+                        const hdrTxt = stepHdr ? (stepHdr.innerText || '').trim().slice(0, 60) : '';
+                        if (vis(createBtn)) return {ats: 'workday', state: 'register', label: 'Create Account'};
+                        if (vis(signInBtn)) return {ats: 'workday', state: 'login', label: 'Sign In'};
+                        if (vis(nextBtn)) {
+                            const nTxt = (nextBtn.innerText || '').trim().toLowerCase();
+                            const st = (nTxt === 'submit' || hdrTxt.toLowerCase().includes('review')) ? 'review' : 'form_step';
+                            return {ats: 'workday', state: st, label: hdrTxt || 'Workday Application Step'};
+                        }
+                        if (vis(advBtn) && !location.pathname.includes('/apply') && !location.pathname.includes('/login')) {
+                            return {ats: 'workday', state: 'job_description', label: 'Job Posting'};
+                        }
+                    }
+                    return null;
+                }"""
+            )
+            if sf_override:
+                return PageAnalysis(
+                    {
+                        "state": sf_override["state"],
+                        "confidence": 98,
+                        "step_label": sf_override["label"],
+                        "ats_hint": sf_override["ats"],
+                        "overlays": [],
+                        "apply_button_id": None,
+                        "reasoning": f"Detected {sf_override['ats']} {sf_override['state']} container deterministically.",
+                    },
+                    fields,
+                )
+        except Exception:
+            pass
+
         dom_ctx = self.fields_to_context_string(fields)
         dom_is_rich = len(fields) >= self._DOM_RICH_THRESHOLD
 

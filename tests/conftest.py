@@ -27,6 +27,7 @@ sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")
 # Load .env so CREDENTIAL_ENCRYPTION_KEY and other secrets are available to all tests
 from dotenv import load_dotenv
 load_dotenv(os.path.join(os.path.dirname(__file__), "..", ".env"))
+os.environ["SKIP_AUTO_MIGRATE"] = "1"
 
 # Patch the Windows event-loop policy override before importing main.py
 # (the override freezes the policy; that breaks pytest-asyncio's own loop management)
@@ -42,6 +43,113 @@ from app.services.auth import get_password_hash, create_access_token, ACCESS_TOK
 # ── In-memory DB ─────────────────────────────────────────────────────────────
 
 TEST_DB_URL = "sqlite:///:memory:"
+
+
+@pytest.fixture(autouse=True)
+def _no_production_side_effects(request):
+    """
+    The test suite must not reach into the real database via app startup.
+
+    `TestClient(app)` fires FastAPI's startup event, which calls
+    `reap_orphans()` — and that uses the real `SessionLocal`, not the in-memory
+    test session. It was caught marking a LIVE `weekly_capture` run "Interrupted
+    by a server restart" while the run was still working: the test suite killed
+    the bookkeeping of a production job.
+
+    Same class of leak as the LLM one: a helper that legitimately owns its own
+    session for background use is wrong when called from a test. Any new startup
+    side effect that touches `SessionLocal` belongs here too.
+
+    A test of reaping itself opts out with @pytest.mark.real_reap_orphans.
+    """
+    if "real_reap_orphans" in request.keywords:
+        yield
+        return
+
+    import app.services.task_runner as task_runner
+
+    with patch.object(task_runner, "reap_orphans", lambda: 0):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_billable_llm_calls(request):
+    """
+    No test may reach a real model, and no test may write to the real database.
+
+    This guard exists because both happened. ~20 tests construct
+    `JobPreparationAgent(db)` without mocking its LLM, which builds a bridge
+    from settings — and once DEEPSEEK_API_KEY was configured, a single suite run
+    made **86 billable DeepSeek calls consuming 47,792 input tokens**. The same
+    runs wrote `llm_usage` rows and `system_issues` into the production
+    `career_revolution.db`, because the budget and issue helpers fall back to
+    `SessionLocal()` when handed no session (correct for background workers,
+    wrong for tests).
+
+    Sealed at the provider boundary rather than at the network layer, so the
+    public `text()`/`vision()` logic still runs and stays under test:
+
+      _deepseek_text / _gemini_vision  -> canned error, never a socket
+      check_and_reserve (bridge's ref) -> allow, without touching any DB
+      record_tokens                    -> no-op
+      _report_unconfigured             -> error dict, no DB write
+
+    Only the bridge module's imported references are patched, so
+    `llm_budget.check_and_reserve` itself remains fully exercised by
+    tests/test_llm_governance.py with its own in-memory session.
+
+    A test that genuinely wants to spend money opts in with
+    @pytest.mark.real_llm.
+    """
+    if "real_llm" in request.keywords:
+        yield
+        return
+
+    import agents.core.llm_bridge as bridge_mod
+    from app.services.llm_budget import BudgetDecision
+
+    async def _blocked_text(self, prompt, tier):
+        return {"error": "LLM disabled in tests", "llm_blocked_by_test": True}
+
+    async def _blocked_vision(self, prompt, image_bytes):
+        return {"error": "LLM disabled in tests", "llm_blocked_by_test": True}
+
+    def _allow(provider, prompt="", db=None):
+        return BudgetDecision(True, "", provider, 0)
+
+    with patch.object(bridge_mod.LLMBridge, "_deepseek_text", _blocked_text), \
+         patch.object(bridge_mod.LLMBridge, "_gemini_vision", _blocked_vision), \
+         patch.object(bridge_mod, "check_and_reserve", _allow), \
+         patch.object(bridge_mod, "record_tokens", lambda *a, **k: None), \
+         patch.object(bridge_mod, "_report_unconfigured",
+                      lambda provider, detail: {"error": f"{provider} not configured: {detail}"}):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _stub_jit_liveness(request):
+    """
+    Tests must never make outbound HTTP calls implicitly.
+
+    /applications/{id}/prepare and /apply run a just-in-time liveness check
+    against the real posting URL. Left unstubbed it reaches the internet from
+    the test suite, and the fixtures' placeholder URLs genuinely 404 — which
+    turned three passing apply tests into 409s.
+
+    Stubbed to "alive" by default. A test that wants the real behaviour opts in
+    with @pytest.mark.liveness_live.
+    """
+    if "liveness_live" in request.keywords:
+        yield
+        return
+    # Only patch app.main if the test actually uses the `client` fixture or
+    # has already imported `app.main` (avoids heavy top-level import when not needed).
+    if "app.main" in sys.modules or "client" in request.fixturenames:
+        import app.main as main_module
+        with patch.object(main_module, "_check_job_liveness_jit", return_value=None):
+            yield
+    else:
+        yield
 
 
 @pytest.fixture(scope="function")
@@ -404,3 +512,131 @@ def client(db, test_user, auth_token):
         yield c
 
     main_module.app.dependency_overrides.clear()
+
+
+@pytest.fixture(autouse=True)
+def _no_real_notifications():
+    """
+    No test may send a real Telegram / WhatsApp message.
+
+    The notifier reads its tokens from the environment, which `.env` populates
+    with the owner's real bot. Tests that reached an intervention path called
+    notify_action_required for real: observed 2026-11-29 as alerts on the
+    owner's phone during test runs, and as test keys ("stub", "still stuck")
+    in the production notification_log. Blanking the variables makes the
+    notifier report not_configured before it claims a key or opens a socket.
+    Not built on `monkeypatch` (see _no_real_linkedin_guest_api).
+    """
+    import os
+    blank = {k: "" for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "CALLMEBOT_API_KEY",
+                             "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "WHATSAPP_PHONE")}
+    with patch.dict(os.environ, blank):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_linkedin_guest_api():
+    """
+    No test may call LinkedIn's guest API.
+
+    `LinkedInBrowserService._save_jobs` checks each fetched job against the live
+    guest API. TC-FETCH-03 therefore depended on what linkedin.com said about
+    the fake job ids 1001/1002 that day: on 2026-11-29 it answered "closed", the
+    jobs were filtered out, and the test failed with no code change. Tests that
+    exercise this method patch it themselves, which overrides this seal.
+
+    Deliberately NOT built on `monkeypatch`: requesting it here instantiates
+    monkeypatch before `_stub_jit_liveness`, which reverses teardown order —
+    a test that monkeypatches `_check_job_liveness_jit` then "restores" the
+    MagicMock stub, and it leaks into every later test (observed: the closed-
+    posting 409 test began returning 202).
+    """
+    from app.services.linkedin_browser import LinkedInBrowserService
+    with patch.object(
+        LinkedInBrowserService, "_inspect_guest_posting_fast",
+        lambda self, jid, *a, **k: {"is_live": True},
+    ):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_background_launch(request):
+    """
+    No test may start a real background task.
+
+    `task_runner.launch()` opens its **own** `SessionLocal()` — the production
+    database — and runs the worker there. A test that reached it handed a task
+    id from the in-memory DB to a worker reading the real one. Observed
+    2026-11-26: the test task's id was 1, production task #1 (an August
+    `enrich_jobs` run) had its timestamps and result overwritten, and the
+    worker ran `run_automation(1)` against the user's **real application #1**.
+    The grounding gate refused it only because that application happened to be
+    `needs_review`; with a `prepared` one it would have launched a real browser
+    against a real employer. The error column also held a `MagicMock` error from
+    an earlier run, so the leak predates the change that exposed it.
+
+    Launches are recorded on `request.node.launched` instead. A test that
+    genuinely needs the runner opts out with @pytest.mark.real_task_launch.
+    """
+    if "real_task_launch" in request.keywords:
+        yield
+        return
+    import app.services.task_runner as task_runner
+
+    launched = []
+    request.node.launched = launched
+    with patch.object(task_runner, "launch",
+                      lambda task_id, worker: launched.append((task_id, worker))):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_apply_browser(request):
+    """
+    No test may drive the real auto-apply browser.
+
+    Found by MT-1's own evidence capture: screenshots of LinkedIn's real sign-in
+    page appeared in the user's `uploads/1/applications/1/` during suite runs.
+    Some test reached `_run_playwright_in_thread` for real — a live Chromium
+    session against linkedin.com from the test suite. Before MT-1 that browser
+    was headed, so it would have opened visible windows mid-run.
+
+    The stub raises, so the culprit fails loudly rather than being silently
+    faked. Tests that need the session monkeypatch it themselves, which takes
+    precedence over this fixture.
+    """
+    import agents.auto_apply_agent as agent_mod
+
+    def _sealed(*a, **k):
+        raise AssertionError(
+            f"{request.node.nodeid} reached the real auto-apply browser session. "
+            "Monkeypatch agents.auto_apply_agent._run_playwright_in_thread."
+        )
+
+    with patch.object(agent_mod, "_run_playwright_in_thread", _sealed):
+        yield
+
+
+@pytest.fixture(autouse=True)
+def _uploads_go_to_a_temp_dir(tmp_path, monkeypatch):
+    """
+    No test may write into the real `uploads/` tree.
+
+    Test user #1 and the instance owner share an id, so every relative write
+    under `uploads/1/...` landed in the owner's real folder: tailored-CV and
+    cover-letter PDFs from the prepare tests, fake uploads from the security
+    tests. Found 2026-11-26 by diffing the folder across a suite run (6 files).
+
+    Works because every writer now reads the one root,
+    `settings.upload_base_path`, instead of its own hardcoded "uploads".
+    """
+    from app.config import settings
+
+    root = str(tmp_path / "uploads")
+    monkeypatch.setattr(settings, "upload_base_path", root)
+    try:
+        import app.main as main_module
+        monkeypatch.setattr(main_module.document_service, "upload_base_path", root)
+    except Exception:
+        pass
+    yield

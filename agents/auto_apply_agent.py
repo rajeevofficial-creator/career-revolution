@@ -70,17 +70,14 @@ async def _type_like_human(page, selector: str, text: str):
 
 
 def _stealth_headers() -> dict:
-    """Return realistic browser-like headers to avoid bot fingerprinting."""
+    """Return realistic browser-like headers without overriding Referer (which breaks Workday / SuccessFactors CORS API calls)."""
     user_agents = [
         "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36",
         "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/121.0.0.0 Safari/537.36",
-        "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:123.0) Gecko/20100101 Firefox/123.0",
     ]
     return {
         "User-Agent": random.choice(user_agents),
         "Accept-Language": "en-US,en;q=0.9",
-        "Accept-Encoding": "gzip, deflate, br",
-        "Referer": "https://www.google.com/",
         "DNT": "1",
     }
 
@@ -96,37 +93,69 @@ def _random_viewport() -> dict:
     return random.choice(viewports)
 
 
-def _generate_password(length: int = 14) -> str:
-    """Generate a strong random password for new portal accounts."""
-    chars = string.ascii_letters + string.digits + "!@#$%^&*"
-    return "".join(random.choices(chars, k=length))
+def _generate_password(length: int = 16) -> str:
+    """
+    A fresh random password for each new portal account.
 
+    This used to return ONE fixed string, committed to the repository: every
+    account the agent created — at every employer, for every user — shared a
+    password anyone with the source could read. Generated with `secrets`, and
+    shaped to pass strict ATS policies (Workday, SuccessFactors, Taleo): upper,
+    lower, digits and a special character, no character three times in a row.
+    """
+    import secrets
+    import string
+    specials = "!@#$"
+    alphabet = string.ascii_letters + string.digits + specials
+    while True:
+        chars = [secrets.choice(string.ascii_uppercase) for _ in range(2)]             + [secrets.choice(string.ascii_lowercase) for _ in range(4)]             + [secrets.choice(string.digits) for _ in range(2)]             + [secrets.choice(specials)]             + [secrets.choice(alphabet) for _ in range(max(0, length - 9))]
+        secrets.SystemRandom().shuffle(chars)
+        pw = "".join(chars)
+        if not any(pw[i] == pw[i + 1] == pw[i + 2] for i in range(len(pw) - 2)):
+            return pw
 
 # ─────────────────────────────────────────────────────────────────────────────
 # ATS Platform Detectors
 # ─────────────────────────────────────────────────────────────────────────────
 
+#: ATS platforms by registered host. Matched on the host, never as a substring
+#: of the whole URL: `"jobs.ch" in url` also fired on `ictjobs.ch` (seen in the
+#: job-room sample) and would on any tracking parameter that names a portal —
+#: job-room hands out jobup.ch links carrying `utm_source=job-room.ch`.
+_ATS_HOSTS = (
+    ("linkedin.com", "linkedin"),
+    ("myworkdayjobs.com", "workday"),
+    ("workday.com", "workday"),
+    ("greenhouse.io", "greenhouse"),
+    ("lever.co", "lever"),
+    ("successfactors.com", "successfactors"),
+    ("successfactors.eu", "successfactors"),
+    ("smartrecruiters.com", "smartrecruiters"),
+    ("taleo.net", "taleo"),
+    ("icims.com", "icims"),
+    ("jobs.ch", "jobsch"),
+    # job-room.ch is a listing that points elsewhere; see app/services/job_room.py.
+    ("job-room.ch", "jobroom"),
+    ("work.swiss", "jobroom"),
+)
+
+
 def _detect_ats(url: str) -> str:
-    """Detect which ATS platform a URL belongs to."""
-    url_lower = url.lower()
-    if "linkedin.com" in url_lower:
-        return "linkedin"
-    if "workday.com" in url_lower or "myworkdayjobs.com" in url_lower:
-        return "workday"
-    if "greenhouse.io" in url_lower or "boards.greenhouse" in url_lower:
-        return "greenhouse"
-    if "lever.co" in url_lower or "jobs.lever.co" in url_lower:
-        return "lever"
-    if "successfactors" in url_lower or "successfactors.eu" in url_lower:
+    """Detect which ATS platform a URL belongs to, by its host."""
+    from urllib.parse import urlparse
+
+    if not url:
+        return "generic"
+    u = url if "://" in url else "https://" + url
+    host = (urlparse(u).netloc or "").lower().split(":")[0]
+    for domain, ats in _ATS_HOSTS:
+        if host == domain or host.endswith("." + domain):
+            return ats
+    # SuccessFactors tenants sometimes live on customer domains with the
+    # product name in a subdomain (e.g. career5.successfactors.eu is covered
+    # above; jobs.sap-successfactors... is not), so keep that one heuristic.
+    if "successfactors" in host:
         return "successfactors"
-    if "smartrecruiters.com" in url_lower:
-        return "smartrecruiters"
-    if "taleo.net" in url_lower:
-        return "taleo"
-    if "icims.com" in url_lower:
-        return "icims"
-    if "jobs.ch" in url_lower:
-        return "jobsch"
     return "generic"
 
 
@@ -255,7 +284,7 @@ async def _apply_linkedin(page, app_data: dict, creds: dict) -> dict:
                 return {
                     "success": False,
                     "intervention": True,
-                    "message": "LinkedIn login requires additional verification (2FA or checkpoint). Please log in manually in the open browser window, then click 'Resume Automation'.",
+                    "message": "LinkedIn login requires additional verification (2FA or checkpoint). Reconnect LinkedIn from the dashboard (or paste the code LinkedIn emailed you), then click 'Resume Automation'.",
                     "log": log,
                 }
         else:
@@ -917,8 +946,8 @@ async def _fill_linkedin_easy_apply_form(page, app_data: dict, log: list) -> dic
         "message": (
             "LinkedIn Easy Apply needs manual completion — likely has required questions "
             "(e.g. work authorization, specific screening questions) that need your input. "
-            "The browser window is still open. Please complete the form manually and click Submit, "
-            "then click 'Resume Automation' in the app."
+            "The screenshot shows the questions it stopped on. Open the posting yourself to "
+            "answer them and submit, then mark the application as applied."
         ),
         "log": log,
     }
@@ -1269,7 +1298,7 @@ async def _fill_generic_form(page, app_data: dict, log: list) -> dict:
         return {
             "success": False,
             "intervention": True,
-            "message": "CAPTCHA detected. Please solve it in the open browser window, then click 'Resume Automation'.",
+            "message": "CAPTCHA detected. The portal requires a human check, so this application needs to be finished by hand — open the posting from the dialog and submit it there.",
             "log": log,
         }
 
@@ -1508,6 +1537,142 @@ async def _execute_agent_action(page, decision: dict, app_data: dict, log: list)
         
     return False
 
+#: Chromium flags that make a headless run look like an ordinary browser.
+#: Mirrors `linkedin_browser._STEALTH_ARGS`, which has been running headless
+#: against LinkedIn for months — so this is a proven set, not a guess.
+_HEADLESS_ARGS = [
+    "--disable-blink-features=AutomationControlled",
+    "--no-sandbox",
+    "--disable-dev-shm-usage",
+    "--disable-infobars",
+    "--disable-extensions",
+    "--disable-gpu",
+    "--window-size=1280,900",
+    "--lang=en-US,en",
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--disable-features=IsolateOrigins,site-per-process",
+]
+
+#: Flags for the headed debugging mode. Kept separate so the two cannot drift
+#: into one list that is wrong for both.
+_HEADED_ARGS = [
+    "--start-maximized",
+    "--disable-blink-features=AutomationControlled",
+    "--disable-infobars",
+    "--no-first-run",
+    "--no-default-browser-check",
+]
+
+#: How many form fields to describe back to the user. A long portal form has
+#: dozens; the point is to show what the agent was looking at, not to mirror
+#: the page.
+_MAX_REPORTED_FIELDS = 25
+
+
+async def _capture_intervention_evidence(page, app_data: dict, user_email: str) -> dict:
+    """Record what the agent was looking at when it got stuck (MT-1).
+
+    This is the whole reason headless is now safe. Previously the only way to
+    see why an application stalled was to look at the Chromium window on the
+    server's desktop — which the user could not reach even locally once the
+    session had closed, because the context is torn down before they are asked
+    anything. "Check the browser window" was already an instruction nobody
+    could follow.
+
+    Captured **before** `context.close()`, because afterwards there is nothing
+    left to look at:
+
+    * a full-page screenshot, stored under the user's own upload directory and
+      served only through an authenticated route (§0.11);
+    * the URL, title and the visible, editable form fields, so a question the
+      agent could not answer is legible as text rather than only as a picture.
+
+    A failure here must never turn a recoverable intervention into an error —
+    the diagnosis may not break what it describes (§0.8). Everything is
+    best-effort and returns `{}` on failure.
+    """
+    evidence: dict = {}
+    try:
+        evidence["url"] = page.url
+    except Exception:
+        pass
+    try:
+        evidence["title"] = await page.title()
+    except Exception:
+        pass
+
+    # ── the fields ──────────────────────────────────────────────────────────
+    try:
+        evidence["fields"] = await page.evaluate(
+            """
+            () => {
+              const out = [];
+              const els = document.querySelectorAll(
+                'input:not([type=hidden]), textarea, select'
+              );
+              for (const el of els) {
+                const r = el.getBoundingClientRect();
+                if (!r.width || !r.height) continue;          // invisible
+                let label = '';
+                if (el.labels && el.labels.length) label = el.labels[0].innerText;
+                label = (label || el.getAttribute('aria-label') ||
+                         el.getAttribute('placeholder') || el.name || el.id || '').trim();
+                out.push({
+                  label: label.slice(0, 120),
+                  type: (el.type || el.tagName || '').toLowerCase(),
+                  required: !!el.required,
+                  filled: !!(el.value && String(el.value).trim()),
+                });
+                if (out.length >= 60) break;
+              }
+              return out;
+            }
+            """
+        )
+        if isinstance(evidence.get("fields"), list):
+            evidence["fields"] = evidence["fields"][:_MAX_REPORTED_FIELDS]
+    except Exception as e:
+        logger.debug(f"Could not read form fields for intervention evidence: {e}")
+
+    # ── the screenshot ──────────────────────────────────────────────────────
+    try:
+        safe_user = user_email.replace("@", "_").replace(".", "_")
+        app_id = app_data.get("application_id") or "unknown"
+        from app.config import settings as _settings
+        rel_dir = os.path.join(
+            _settings.upload_base_path or "uploads", str(app_data.get("user_id") or safe_user),
+            "applications", str(app_id),
+        )
+        os.makedirs(rel_dir, exist_ok=True)
+        name = f"intervention_{datetime.utcnow().strftime('%Y%m%d_%H%M%S')}.png"
+        path = os.path.join(rel_dir, name)
+        await page.screenshot(path=path, full_page=True)
+        evidence["screenshot_path"] = path
+        logger.info(f"Captured intervention screenshot: {path}")
+    except Exception as e:
+        logger.warning(f"Could not capture intervention screenshot: {e}")
+
+    return evidence
+
+
+async def _attach_evidence(page, app_data: dict, user_email: str, result: dict) -> dict:
+    """Attach intervention evidence to `result`, if it needs any.
+
+    The branch lives here rather than inline in the browser session so it can
+    be tested without a real Playwright. Mutation testing caught this: with the
+    decision inline, disabling it left the whole suite green — the capture
+    helper was covered, and nothing proved it was ever reached.
+
+    A successful run gets no screenshot: it is not a diagnosis, and taking one
+    costs a full-page render on every application.
+    """
+    if not result.get("intervention"):
+        return result
+    result["evidence"] = await _capture_intervention_evidence(page, app_data, user_email)
+    return result
+
+
 def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedin_cookies: list = None) -> dict:
     """
     Run the full Playwright browser session in a dedicated thread with its own
@@ -1543,19 +1708,24 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
             except Exception as _e:
                 logger.warning(f"Could not reset Chromium exit flag: {_e}")
 
+        from app.config import settings as _settings
+        headless = bool(getattr(_settings, "auto_apply_headless", True))
+
         async with async_playwright() as pw:
+            ua = _stealth_headers()["User-Agent"]
             context = await pw.chromium.launch_persistent_context(
                 user_data_dir=profile_dir,
-                headless=False,
-                args=[
-                    "--disable-blink-features=AutomationControlled",
-                    "--disable-infobars",
-                    "--no-first-run",
-                    "--no-default-browser-check",
-                ],
+                # MT-1: headless by default. A visible window belongs to
+                # whoever is sitting at the server, which on a hosted instance
+                # is nobody. See `settings.auto_apply_headless`.
+                headless=headless,
+                args=_HEADLESS_ARGS if headless else _HEADED_ARGS,
                 viewport=_random_viewport(),
-                extra_http_headers=_stealth_headers(),
-                user_agent=_stealth_headers()["User-Agent"],
+                user_agent=ua,
+            )
+            logger.info(
+                f"Auto-apply browser launched ({'headless' if headless else 'headed'}) "
+                f"for {ats}"
             )
 
             try:
@@ -1574,6 +1744,11 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
                 """)
 
                 page = context.pages[0] if context.pages else await context.new_page()
+                if not headless:
+                    try:
+                        await page.bring_to_front()
+                    except Exception:
+                        pass
 
                 # For LinkedIn: verify the session is live before navigating to the job URL.
                 # Stale cookies cause /signup/cold-join redirects if we skip this step.
@@ -1583,7 +1758,7 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
                     for line in session_log:
                         logger.info(line)
                     if not session_ok:
-                        return {
+                        result_dict = {
                             "success": False,
                             "intervention": True,
                             "message": (
@@ -1593,6 +1768,9 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
                             ),
                             "log": session_log,
                         }
+                        return await _attach_evidence(
+                            page, app_data, user_email, result_dict
+                        )
 
                 # Run the new state-machine orchestrator with user's preferred AI provider
                 orchestrator = ApplyOrchestrator(provider=app_data.get("llm_provider", "gemini"))
@@ -1606,7 +1784,14 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
                 # in the intervention/result modal, not just in the server log.
                 if session_log:
                     result_dict["log"] = session_log + result_dict.get("log", [])
-                return result_dict
+
+                # Capture the evidence while the page still exists. Every
+                # intervention path reaches here or the LinkedIn branch above,
+                # and both go through the same helper (§0.5) — which decides
+                # whether evidence is needed, so that decision is testable.
+                return await _attach_evidence(
+                    page, app_data, user_email, result_dict
+                )
 
             finally:
                 # Always close cleanly so Chromium marks exit_type=Normal.
@@ -1633,6 +1818,60 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
 # Main AutoApplyAgent class
 # ─────────────────────────────────────────────────────────────────────────────
 
+def _languages_with_levels(db, user_id: int) -> list:
+    """['Hindi (native)', 'German (professional)', ...] from stored language skills."""
+    try:
+        from app.models.database import UserSkill
+        rows = db.query(UserSkill).filter(UserSkill.user_id == user_id, UserSkill.category == "language").all()
+        return [f"{r.skill_name} ({r.proficiency})" if r.proficiency else r.skill_name for r in rows if r.skill_name]
+    except Exception:
+        return []
+
+
+def _work_history_rows(db, user_id: int) -> list:
+    """Every stored role with month-precise dates, including sub-roles held at
+    the same employer (role_progression). The master summary keeps only years
+    and top-level titles, so a required Start Date could not be filled and real
+    sub-role titles looked invented."""
+    import json as _json
+    try:
+        from app.models.database import UserExperience
+        rows = (db.query(UserExperience).filter(UserExperience.user_id == user_id)
+                .order_by(UserExperience.start_date.desc()).all())
+    except Exception:
+        return []
+    out = []
+    for r in rows:
+        start = r.start_date.strftime("%Y-%m") if r.start_date else ""
+        end = "present" if (r.is_current or not r.end_date) else r.end_date.strftime("%Y-%m")
+        out.append({"title": (r.position or "").strip(), "company": (r.company or "").strip(),
+                    "start": start, "end": end, "dates": f"{start} - {end}"})
+        try:
+            for sub in _json.loads(r.role_progression or "[]") or []:
+                if isinstance(sub, dict) and sub.get("title"):
+                    out.append({"title": sub["title"].strip(), "company": (r.company or "").strip(),
+                                "dates": str(sub.get("dates") or ""), "sub_role_of": (r.position or "").strip()})
+        except Exception:
+            pass
+    return out
+
+
+def _earliest_start_from_notice(notice) -> str:
+    """'2 Months' -> first of the month after today + 2 months, as DD.MM.YYYY.
+    Derived from the user's stated notice period; empty if none is stated."""
+    import re as _re
+    from datetime import date as _date
+    m = _re.search(r"(\d+)\s*(month|monat|mois)", str(notice or ""), _re.IGNORECASE)
+    if not m:
+        return ""
+    months = int(m.group(1))
+    t = _date.today()
+    y, mo = t.year, t.month + months + 1
+    y += (mo - 1) // 12
+    mo = (mo - 1) % 12 + 1
+    return f"01.{mo:02d}.{y}"
+
+
 class AutoApplyAgent:
     """Orchestrates the full auto-apply process for a given JobApplication."""
 
@@ -1651,7 +1890,9 @@ class AutoApplyAgent:
         self.db.commit()
 
     def _get_app_data(self, application: JobApplication, user: User, profile: UserProfile, creds: Optional[AutoApplyCredential]) -> dict:
-        """Build the app_data dict passed to platform strategies."""
+        """Build the app_data dict passed to platform strategies, enriched with 3-Tier Ontology & Master Profile context."""
+        from app.services.profile_context import build_master_context
+
         full_name = (user.full_name or "").strip()
         name_parts = full_name.split(" ", 1)
 
@@ -1666,24 +1907,258 @@ class AutoApplyAgent:
                 company = job.company
                 job_title = job.title
 
+        # Enrich with full Master Profile context (3-Tier Competency Matrix, Work Auth, Languages, Certs, Years Exp)
+        master_ctx = {}
+        try:
+            master_ctx = build_master_context(self.db, user.id) or {}
+        except Exception as e:
+            logger.warning(f"Could not load master profile context for auto-apply: {e}")
+
+        personal = master_ctx.get("personal_details") or {}
+        # Resolve LinkedIn credentials from AutoApplyCredential OR LinkedInSession fallback
+        li_user = (creds.linkedin_username if creds else "") or ""
+        li_pass = (decrypt_value(creds.linkedin_password_enc) if (creds and creds.linkedin_password_enc) else "") or ""
+        if not li_user or not li_pass:
+            session_row = self.db.query(LinkedInSession).filter(LinkedInSession.user_id == user.id).first()
+            if session_row:
+                if not li_user and session_row.linkedin_email_enc:
+                    li_user = decrypt_value(session_row.linkedin_email_enc) or ""
+                if not li_pass and session_row.linkedin_pw_enc:
+                    li_pass = decrypt_value(session_row.linkedin_pw_enc) or ""
+
+        # Resolve or generate portal account credentials for external ATS login/registration
+        from urllib.parse import urlparse
+        from app.services.consolidator_resolver import is_shared_tenant_ats_host, is_consolidator_url
+        domain = ""
+        try:
+            domain = urlparse(url).netloc.lower()
+        except Exception:
+            domain = ""
+        co_label = (company or getattr(application, "company_name", "") or "").strip()
+
+        existing_acct = None
+        user_accounts = (
+            self.db.query(AutoApplyAccount)
+            .filter(AutoApplyAccount.user_id == user.id)
+            .order_by(AutoApplyAccount.created_at.desc())
+            .all()
+        )
+        shared_tenant = is_shared_tenant_ats_host(domain)
+        for acct in user_accounts:
+            acct_url = (acct.platform_url or "").lower()
+            acct_name = (acct.platform_name or "").lower()
+            # Never reuse a consolidator account (e.g. auth.jobs.ch) as an employer ATS account
+            if is_consolidator_url(acct_url):
+                continue
+            from app.services.portal_links import same_company
+            co_match = same_company(co_label, acct.platform_name)
+            dom_match = bool(domain and len(domain) > 4 and domain in acct_url)
+            if shared_tenant:
+                # On shared multi-employer hosts (e.g. career2.successfactors.eu, career5.successfactors.eu),
+                # Company A's account does NOT exist on Company B's tenant — require company match!
+                if co_match:
+                    existing_acct = acct
+                    break
+            else:
+                if dom_match or co_match:
+                    existing_acct = acct
+                    break
+
+        portal_username = (existing_acct.username if existing_acct and existing_acct.username else None) or (creds.email_username if creds and creds.email_username else None) or user.email
+        portal_password = (existing_acct.password if existing_acct and existing_acct.password else None) or _generate_password()
+
+        # Load user's configurable Standard Portal Questionnaire Defaults (with sensible executive defaults)
+        # Salutation and gender are personal facts: never defaulted. Empty means
+        # the agent leaves those questions unanswered (app/services/portal_answers.py).
+        portal_defaults = {
+            "salutation": "",
+            "gender": "",
+            "referral_source": "LinkedIn",
+            "notice_period_dropdown": "2 Months",
+            "notice_period_text": "2 months (can be mutually decided)",
+            "salary_policy": "blank_unless_required",
+            "salary_statement": "Aligned to market as per the role",
+            # Derived from the profile below — never a hardcoded figure, which
+            # was one user's expectation applied to everyone.
+            "salary_range_chf": "",
+            "salary_single_chf": "",
+            "work_authorized_ch": "Yes",
+            "work_permit_type": "Permit C (Settled Foreign National / Niederlassungsbewilligung C)",
+            "require_sponsorship": "No",
+            "previously_employed": "No",
+            "relatives_or_conflicts": "No",
+            "willing_background_check": "Yes",
+        }
+        # Permit facts follow from the profile's work authorisation. "C" (Swiss
+        # settlement permit) already says: authorised to work, no permit or
+        # sponsorship needed. Asking the user the same thing again on a
+        # settings screen — and not using the profile — left EY's "Do you
+        # need a work permit?" unanswered.
+        # Salary from the profile's monthly expectation (Dashboard → Job
+        # Preferences). Forms ask for an annual 100% figure, so 12 × monthly.
+        try:
+            _monthly = int(re.sub(r"[^0-9]", "", str(getattr(profile, "salary_expectation", "") or "")) or 0)
+        except Exception:
+            _monthly = 0
+        if _monthly:
+            portal_defaults["salary_single_chf"] = str(_monthly * 12)
+            portal_defaults["salary_monthly_chf"] = str(_monthly)
+        from app.services.portal_answers import permit_facts_from_work_auth
+        for k, v in permit_facts_from_work_auth(getattr(profile, "work_auth", None) if profile else None).items():
+            portal_defaults[k] = v
+        if creds and creds.other_credentials_enc:
+            try:
+                raw_pd = creds.other_credentials_enc
+                try:
+                    raw_pd = decrypt_value(raw_pd) or raw_pd
+                except Exception:
+                    pass
+                parsed_pd = json.loads(raw_pd)
+                if isinstance(parsed_pd, dict):
+                    pd_inner = parsed_pd.get("portal_defaults", parsed_pd)
+                    if isinstance(pd_inner, dict):
+                        for k, v in pd_inner.items():
+                            if v is not None and str(v).strip() != "":
+                                portal_defaults[k] = v
+            except Exception:
+                pass
+
         return {
             "url": url,
-            "company": company,
-            "job_title": job_title,
+            # Same trap as `co_label` above: not a column.
+            "company": company or getattr(application, "company_name", "") or "",
+            "job_title": job_title or getattr(application, "job_title", "") or "",
             "email": user.email,
+            "portal_username": portal_username,
+            "portal_password": portal_password,
+            "has_existing_portal_account": bool(existing_acct),
             "first_name": name_parts[0] if name_parts else "",
             "last_name": name_parts[1] if len(name_parts) > 1 else "",
-            "phone": profile.phone if profile else "",
-            "location": profile.location if profile else "",
-            "linkedin_url": profile.linkedin_url if profile else "",
+            # The profile is the source; Auto-Application Settings is the fallback.
+            "salutation": (getattr(profile, "salutation", None) if profile else None) or portal_defaults["salutation"],
+            "gender": (getattr(profile, "gender", None) if profile else None) or portal_defaults["gender"],
+            "data_retention": (getattr(profile, "data_retention", None) if profile else None) or "",
+            "referral_source": portal_defaults["referral_source"],
+            "phone": (profile.phone if profile else "") or personal.get("phone", ""),
+            "location": (profile.location if profile else "") or personal.get("location", "Switzerland"),
+            "linkedin_url": (profile.linkedin_url if profile else "") or (creds.linkedin_url if creds else "") or personal.get("linkedin_url", ""),
+            # Personal facts come from the profile or not at all. These fallbacks
+            # used to be one specific user's nationality, permit and date of birth,
+            # which any other user lacking the field would have submitted as theirs.
+            # (The profile column is `work_auth`; `work_authorization` never existed,
+            # so the hardcoded permit text was used on every run.)
+            "work_authorization": (getattr(profile, "work_auth", None) if profile else None) or portal_defaults.get("work_permit_type") or personal.get("work_authorization", ""),
+            "nationality": (profile.nationality if profile and getattr(profile, "nationality", None) else "") or personal.get("nationality", ""),
+            "dob": (profile.dob if profile and getattr(profile, "dob", None) else "") or personal.get("dob", ""),
+            "earliest_start_date": _earliest_start_from_notice(portal_defaults.get("notice_period_dropdown") or (profile.notice_period if profile else None)),
+            "years_experience": (profile.years_experience if profile and getattr(profile, "years_experience", None) else None) or master_ctx.get("years_experience"),
+            "desired_job_title": (profile.desired_job_title if profile and getattr(profile, "desired_job_title", None) else "") or master_ctx.get("target_title", ""),
+            "notice_period": portal_defaults["notice_period_text"],
+            "notice_period_dropdown": portal_defaults["notice_period_dropdown"],
+            "salary_policy": "Leave optional salary fields BLANK. Only if required: a numeric ANNUAL field (Jahresgehalt, annual salary, 100%) gets salary_single_chf; a MONTHLY field gets salary_monthly_chf; free text gets salary_statement. Never invent a range.",
+            "salary_monthly_chf": portal_defaults.get("salary_monthly_chf", ""),
+            "salary_statement": portal_defaults["salary_statement"],
+            "salary_range_chf": portal_defaults["salary_range_chf"],
+            "salary_single_chf": portal_defaults["salary_single_chf"],
+            "portal_defaults": portal_defaults,
+            # With levels, from the stored skills ("German (professional)"). The
+            # master summary carries names only, and the form step then GUESSED
+            # proficiency (EY #5: "Hindi — lowest label match").
+            "languages": _languages_with_levels(self.db, user.id) or master_ctx.get("languages") or [],
+            "certifications": master_ctx.get("certifications", []),
+            # Work history as the profile records it, so required experience rows
+            # (Job/Functional Title, Start Date) are filled with real entries.
+            # These rows used to be filled with an invented title and date.
+            "work_history": _work_history_rows(self.db, user.id) or [
+                {"title": e.get("role"), "company": e.get("company"), "dates": e.get("dates")}
+                for e in (master_ctx.get("experience") or [])[:6]
+            ],
+            "competency_pillars": [
+                {"pillar": p.get("pillar"), "capabilities": p.get("items", [])[:6]}
+                for p in (master_ctx.get("competency_matrix") or [])[:3]
+                if isinstance(p, dict)
+            ],
+            "top_skills": (master_ctx.get("skills") or [])[:25],
             "cv_path": application.cv_path,
             "cover_letter": application.cover_letter,
-            "linkedin_username": creds.linkedin_username if creds else "",
-            "linkedin_password": decrypt_value(creds.linkedin_password_enc) if creds else "",
-            "email_username": creds.email_username if creds else "",
-            "email_password": decrypt_value(creds.email_password_enc) if creds else "",
+            "linkedin_username": li_user,
+            "linkedin_password": li_pass,
+            "email_username": creds.email_username if creds else user.email,
+            "email_password": decrypt_value(creds.email_password_enc) if (creds and creds.email_password_enc) else "",
             "llm_provider": (creds.llm_provider or "gemini") if creds else "gemini",
         }
+
+    def _resolve_job_room(self, application: JobApplication, url: str, log: list):
+        """Turn a job-room.ch ad into a destination, or a reason to stop (APP-2).
+
+        Returns ``(stop_result, resolved_url)`` — exactly one is set.
+
+        * **Closed at the source** (`CANCELLED` / `ARCHIVED`): the job is
+          retired through the one liveness rule, the application goes back to
+          draft with the reason, and no browser starts. 36.5% of sampled
+          "live" job-room ads were in this state.
+        * **A URL to apply at**: returned, and the caller re-detects the ATS on
+          it — a third of published ads land on jobs.ch or a known ATS.
+        * **E-mail, phone or post only**: an intervention naming the channel.
+          The app does not send e-mail on the user's behalf, so it says where
+          to send it rather than pretending it can.
+        * **API unreachable**: an intervention, never a guess, and never the
+          old behaviour of driving the job-room page itself.
+        """
+        from app.services import job_room
+        from app.services.job_liveness import JobLivenessService, LivenessVerdict, DEAD
+
+        ad = job_room.fetch_ad(url)
+        if ad is None:
+            # A job-room host without an ad id (a search page, the RAV sign-up
+            # page): there is nothing here to apply to.
+            msg = ("This job-room.ch link is not a job ad (no ad id in the URL), "
+                   "so there is nothing to apply to. Open the posting and use its "
+                   "own application link.")
+            self._set_status(application, "requires_intervention", msg, [msg])
+            return {"status": "intervention", "message": msg}, None
+
+        log.append(f"job-room ad {ad.ad_id}: status {ad.status or 'unknown'}, channel {ad.channel}")
+
+        if ad.is_open is False:
+            if application.job_opportunity_id:
+                job = self.db.query(JobOpportunity).filter(
+                    JobOpportunity.id == application.job_opportunity_id
+                ).first()
+                if job is not None:
+                    JobLivenessService().apply_verdict(
+                        self.db, job,
+                        LivenessVerdict(DEAD, f"job-room reports the ad as {ad.status}", "TAPI", 200),
+                    )
+            msg = (f"This posting was withdrawn on job-room.ch (status {ad.status}). "
+                   "Nothing was submitted, and it has been removed from your matches.")
+            self._set_status(application, "draft", msg, log + [msg])
+            return {"status": "closed", "message": msg}, None
+
+        if ad.is_open is None and ad.error:
+            msg = (f"Could not reach job-room.ch to find where this job takes applications "
+                   f"({ad.error}). Nothing was submitted — try again shortly.")
+            self._set_status(application, "requires_intervention", msg, log + [msg])
+            return {"status": "intervention", "message": msg}, None
+
+        if ad.channel == "url":
+            log.append(f"job-room points to {ad.apply_url}")
+            return None, ad.apply_url
+
+        where = {
+            "email": f"by e-mail to {ad.email}",
+            "phone": f"by phone on {ad.phone}",
+            "post": f"by post to {ad.post_address}",
+        }.get(ad.channel)
+        if where:
+            msg = (f"{ad.company or 'This employer'} takes applications {where}, not through "
+                   "a web form, so auto-apply cannot submit it. Your tailored CV and cover "
+                   "letter are ready to download and send.")
+        else:
+            msg = ("job-room.ch lists no application channel for this ad. Open the posting "
+                   "to find the employer's contact details.")
+        self._set_status(application, "requires_intervention", msg, log + [msg])
+        return {"status": "intervention", "message": msg, "channel": ad.channel}, None
 
     async def run_automation(self, application_id: int) -> dict:
         """
@@ -1702,6 +2177,19 @@ class AutoApplyAgent:
             self._set_status(application, "requires_intervention",
                              "Materials not prepared. Please generate a Tailored CV and Cover Letter first.")
             return {"status": "intervention", "message": "Materials not ready"}
+
+        if application.status == "needs_review":
+            self._set_status(
+                application,
+                "needs_review",
+                "Application materials contain ungrounded claims flagged by the grounding gate. "
+                "Please open Prep, review/edit the CV & Cover Letter, and save before auto-applying.",
+            )
+            return {
+                "status": "intervention",
+                "error_code": "grounding_review_required",
+                "message": "Application requires review of flagged claims before auto-apply.",
+            }
 
         url = application.application_url or ""
         if application.job_opportunity_id:
@@ -1723,12 +2211,86 @@ class AutoApplyAgent:
                 self.db.commit()
 
         ats = _detect_ats(url)
+
+        # APP-2: a job-room.ch ad is a listing, not a form. Resolve it to where
+        # one actually applies before any browser starts. It used to fall
+        # through to `generic`, which drove the job-room page itself — 56% of
+        # the catalogue, none of it ever reachable that way.
+        resolution_log: list = []
+        if ats == "jobroom":
+            stop, resolved = self._resolve_job_room(application, url, resolution_log)
+            if stop is not None:
+                return stop
+            url = resolved
+            ats = _detect_ats(url)
+            resolution_log.append(f"Applying at the destination: {ats.upper()} ({url})")
+
+        # Consolidator Stage-2 Resolution: if the URL (or the destination resolved from job-room.ch)
+        # is a jobs.ch vacancy, resolve it via the jobs.ch public API to its real employer ATS URL
+        # (or retire it immediately if HTTP 404/410) BEFORE launching any browser!
+        if ats == "jobsch":
+            from app.services import consolidator_resolver as cr
+            from app.services.job_liveness import JobLivenessService, LivenessVerdict, DEAD
+
+            jch_ad = cr.fetch_jobs_ch_ad(url)
+            if jch_ad is not None:
+                resolution_log.append(
+                    f"jobs.ch ad {jch_ad.ad_id}: open={jch_ad.is_open}, method={jch_ad.application_method}"
+                )
+                if jch_ad.is_open is False:
+                    if application.job_opportunity_id:
+                        job = self.db.query(JobOpportunity).filter(
+                            JobOpportunity.id == application.job_opportunity_id
+                        ).first()
+                        if job is not None:
+                            JobLivenessService().apply_verdict(
+                                self.db, job,
+                                LivenessVerdict(DEAD, jch_ad.status_reason, "TAPI", jch_ad.http_status or 410),
+                            )
+                    msg = (
+                        f"This vacancy has expired on jobs.ch ({jch_ad.status_reason}). "
+                        "Nothing was submitted, and it has been removed from your matches."
+                    )
+                    self._set_status(application, "draft", msg, resolution_log + [msg])
+                    return {"status": "closed", "message": msg}
+                if jch_ad.apply_url:
+                    url = jch_ad.apply_url
+                    ats = _detect_ats(url)
+                    resolution_log.append(
+                        f"jobs.ch consolidator resolved to employer ATS: {ats.upper()} ({url})"
+                    )
+                elif jch_ad.is_open is True and not jch_ad.apply_url:
+                    msg = (
+                        f"{jch_ad.company or 'This employer'} collects applications inside jobs.ch's "
+                        "own 2FA/magic-link portal rather than an external employer ATS. "
+                        "Click Open Portal to submit your prepared CV & Cover Letter directly on jobs.ch."
+                    )
+                    self._set_status(application, "requires_intervention", msg, resolution_log + [msg])
+                    return {"status": "intervention", "message": msg}
+        # Clear the previous run's evidence before starting, or the modal shows
+        # a screenshot of a page this run never visited — a stale diagnosis is
+        # worse than none, because it is believed.
+        application.intervention_screenshot_path = None
+        application.intervention_context = None
         self._set_status(application, "applying",
                          f"Starting automation for {ats.upper()} platform...",
-                         [f"Detected ATS: {ats.upper()}", f"Target URL: {url}"])
+                         resolution_log + [f"Detected ATS: {ats.upper()}", f"Target URL: {url}"])
 
         app_data = self._get_app_data(application, user, profile, creds)
         app_data["url"] = url
+        # Needed so an intervention screenshot lands in this user's own upload
+        # directory, under this application (MT-1).
+        app_data["application_id"] = application.id
+        app_data["user_id"] = application.user_id
+
+        # AA-RESUME-1: the user's answer to the last intervention (a
+        # verification code or activation link), handed to this run once and
+        # then cleared, so a stale one-time code is never re-typed on a later run.
+        answer = (application.auto_apply_intervention_data or "").strip()
+        if answer:
+            app_data["user_intervention_answer"] = answer
+            application.auto_apply_intervention_data = None
+            self.db.commit()
 
         result = {"success": False, "intervention": True, "message": "Unknown error", "log": []}
 
@@ -1787,6 +2349,7 @@ class AutoApplyAgent:
             application.intervention_message = None
 
             # Polling email for confirmation (Double-lock verification)
+            email_verified = False
             if app_data.get("email_username") and app_data.get("email_password"):
                 log_lines.append("Polling email for application confirmation (Double-lock verification)...")
                 try:
@@ -1800,9 +2363,53 @@ class AutoApplyAgent:
                         log_lines.append("No confirmation email found yet (this is common, visual success still holds).")
                 except Exception as ev_err:
                     log_lines.append(f"Email verification check failed: {ev_err}")
+
+            # Send WhatsApp notification for successful submission
+            try:
+                from app.services.whatsapp_notifier import WhatsAppNotificationService
+                WhatsAppNotificationService().notify_application_submitted(
+                    company=app_data.get("company", "Company"),
+                    job_title=app_data.get("job_title", "Role"),
+                    email_verified=email_verified,
+                    dedupe_key=f"submitted:{application.id}",
+                )
+            except Exception:
+                pass
         elif result.get("intervention"):
             application.status = "requires_intervention"
             application.intervention_message = result.get("message", "")
+
+            # MT-1: the browser is headless, so this evidence is the only thing
+            # standing between the user and "it didn't work, no idea why".
+            evidence = result.get("evidence") or {}
+            shot = evidence.get("screenshot_path")
+            application.intervention_screenshot_path = shot or None
+            context = {k: v for k, v in evidence.items() if k != "screenshot_path"}
+            application.intervention_context = json.dumps(context) if context else None
+            if shot:
+                log_lines.append("Captured a screenshot of the page where the agent stopped.")
+            else:
+                # Say so, rather than leaving the user wondering why the modal
+                # has no picture (§0.2 rule 7).
+                log_lines.append(
+                    "Could not capture a screenshot of the page — the browser "
+                    "session had already ended."
+                )
+
+            # Send WhatsApp notification when human action is required
+            try:
+                from app.services.whatsapp_notifier import WhatsAppNotificationService, reason_fingerprint
+                WhatsAppNotificationService().notify_action_required(
+                    company=app_data.get("company", "Company"),
+                    job_title=app_data.get("job_title", "Role"),
+                    reason=result.get("message", "Human review required"),
+                    url=app_data.get("url", ""),
+                    # Once per application per distinct blocker: a rerun that stops
+                    # on the same field must not page the user again.
+                    dedupe_key=f"action:{application.id}:{reason_fingerprint(result.get('message', ''))}",
+                )
+            except Exception:
+                pass
         else:
             application.status = "draft"
             application.intervention_message = result.get("message", "")
@@ -1812,18 +2419,36 @@ class AutoApplyAgent:
         existing_log.extend(log_lines)
         application.auto_apply_log = json.dumps(existing_log[-50:])  # Keep last 50 entries
 
-        # Save new account if created
+        # Save new account if created (avoid duplicate rows for the same platform_url + username)
         if new_account:
-            account = AutoApplyAccount(
-                user_id=application.user_id,
-                application_id=application.id,
-                platform_name=new_account.get("platform_name", ""),
-                platform_url=new_account.get("platform_url", ""),
-                username=new_account.get("username", ""),
-                password=new_account.get("password", ""),
-                notes=new_account.get("notes", ""),
+            existing_acct = (
+                self.db.query(AutoApplyAccount)
+                .filter(
+                    AutoApplyAccount.user_id == application.user_id,
+                    AutoApplyAccount.username == new_account.get("username", ""),
+                    AutoApplyAccount.platform_name == new_account.get("platform_name", ""),
+                )
+                .first()
             )
-            self.db.add(account)
+            if existing_acct:
+                # Never replace the stored password here. A "new account" for a
+                # platform we already hold an account on means a registration was
+                # ATTEMPTED on an existing email — which the portal refuses — so
+                # its freshly generated password was never accepted. Overwriting
+                # replaced a working EY password with a dead one (2026-11-29).
+                # Password changes come only from the user (Fix Login).
+                existing_acct.notes = new_account.get("notes", existing_acct.notes)
+            else:
+                account = AutoApplyAccount(
+                    user_id=application.user_id,
+                    application_id=application.id,
+                    platform_name=new_account.get("platform_name", ""),
+                    platform_url=new_account.get("platform_url", ""),
+                    username=new_account.get("username", ""),
+                    password=new_account.get("password", ""),
+                    notes=new_account.get("notes", ""),
+                )
+                self.db.add(account)
 
         self.db.commit()
 
@@ -1832,4 +2457,369 @@ class AutoApplyAgent:
             "message": result.get("message", ""),
             "log": log_lines,
             "new_account_created": bool(new_account),
+            "llm_refused": bool(result.get("llm_refused")),
         }
+
+    async def probe_and_prepare_portal(self, application_id: int) -> dict:
+        """
+        Live Portal Probe & Account Verification (called during Prepare to Apply):
+          1. Visits the actual job URL in headless Playwright.
+          2. Verifies the posting is still live and has an active Apply entry point.
+          3. Checks if the portal requires login/account creation — re-validates existing
+             DB credentials or creates a new account (with IMAP verification) if needed.
+          4. Classifies the portal truthfully (`auto_apply:full` vs `auto_apply:assisted`
+             vs `auto_apply:blocked` CAPTCHA) WITHOUT submitting the application yet,
+             and updates both `AutoApplyAccount` and `JobApplication.status`.
+        """
+        from urllib.parse import urlparse
+
+        application = self.db.query(JobApplication).filter(JobApplication.id == application_id).first()
+        if not application:
+            return {"status": "error", "message": "Application not found"}
+
+        user = self.db.query(User).filter(User.id == application.user_id).first()
+        profile = self.db.query(UserProfile).filter(UserProfile.user_id == application.user_id).first()
+        creds = self.db.query(AutoApplyCredential).filter(AutoApplyCredential.user_id == application.user_id).first()
+
+        url = application.application_url or ""
+        if application.job_opportunity_id:
+            job = self.db.query(JobOpportunity).filter(JobOpportunity.id == application.job_opportunity_id).first()
+            if job:
+                url = url or job.application_url
+        if not url:
+            return {"status": "skipped", "message": "No URL to probe"}
+
+        app_data = self._get_app_data(application, user, profile, creds)
+        app_data["url"] = url
+        dom = urlparse(url).netloc.lower()
+        co_name = app_data.get("company") or dom
+
+        def _probe_sync() -> dict:
+            async def _run_probe():
+                from playwright.async_api import async_playwright
+                from agents.apply_engine.orchestrator import ApplyOrchestrator
+                from agents.apply_engine.page_analyst import PageState
+
+                log = [f"[PortalProbe] Probing {url}"]
+                new_acct = None
+                portal_mode = "auto_apply:full"
+                issue_code = None
+                reason = "Live Apply form verified — Ready for Run Auto"
+                is_live_open = True
+                final_url = url
+
+                def _classify_portal_issue(text_low: str, fallback_code: str, fallback_msg: str):
+                    tried_email = app_data.get("portal_username") or app_data.get("email") or "your email"
+                    if "wrong email address or password or your account might be locked" in text_low:
+                        return (
+                            "account_locked",
+                            f'Portal ({dom}) rejected login for {tried_email}: "You may have entered the wrong email address or password or your account might be locked." Click Fix Login to enter your existing password or reset it.',
+                        )
+                    if any(k in text_low for k in ("account is locked", "account locked", "too many failed", "temporarily locked", "unlock your account")):
+                        return (
+                            "account_locked",
+                            f"Portal ({dom}) reports the account for {tried_email} is locked. Unlock or reset your password on the portal, then update it via Fix Login.",
+                        )
+                    if any(k in text_low for k in ("already exists", "already registered", "email is already in use", "account with this email", "duplicate email", "user already exists")):
+                        return (
+                            "email_already_exists",
+                            f"An account for {tried_email} already exists on {dom} with a different password. Click Fix Login to enter your existing portal password.",
+                        )
+                    if any(k in text_low for k in ("invalid email", "invalid password", "incorrect password", "wrong password", "authentication failed", "unable to sign in", "login failed", "credentials are incorrect")):
+                        return (
+                            "login_failed",
+                            f"Portal ({dom}) rejected stored password for {tried_email}. Click Fix Login to enter your working password.",
+                        )
+                    if any(k in text_low for k in ("captcha", "recaptcha", "hcaptcha", "verify you are human", "two-factor", "authenticator", "2fa")):
+                        return "captcha_or_mfa", f"Portal ({dom}) requires human CAPTCHA or 2FA verification — click Open Portal."
+                    if any(k in text_low for k in ("single sign-on", "sso required")):
+                        return "sso_only", f"Portal ({dom}) requires Single Sign-On (SSO) — click Open Portal."
+                    return fallback_code, fallback_msg
+
+                async with async_playwright() as pw:
+                    browser = await pw.chromium.launch(headless=True)
+                    context = await browser.new_context(
+                        viewport={"width": 1440, "height": 900},
+                        user_agent=_stealth_headers()["User-Agent"],
+                    )
+                    page = await context.new_page()
+                    try:
+                        from app.services.llm_budget import reset_loop_state
+                        reset_loop_state()
+                    except Exception:
+                        pass
+                    orch = ApplyOrchestrator(provider=app_data.get("llm_provider", "gemini"))
+                    orch._new_account = None
+                    prev_probe_sig = None
+                    same_probe_count = 0
+
+                    try:
+                        await page.goto(url, wait_until="domcontentloaded", timeout=35000)
+                        if "myworkdayjobs.com" in page.url:
+                            try:
+                                await page.wait_for_load_state("networkidle", timeout=15000)
+                            except Exception:
+                                pass
+                        await _human_delay(1800, 2800)
+                        await orch._dismiss_overlays(page, log)
+
+                        # Up to 6 probe steps: Job Description -> Click Apply -> Login/Register -> Email Verify -> Verify Form State (STOP before submit!)
+                        for step in range(6):
+                            final_url = page.url or final_url
+                            analysis = await orch._analyst.analyse(page)
+                            log.append(f"[PortalProbe step {step+1}] state={analysis.state.value} step='{analysis.step_label}'")
+                            if analysis.raw.get("llm_refused"):
+                                portal_mode = "auto_apply:assisted"
+                                issue_code = "llm_refused"
+                                reason = analysis.raw.get("error") or "LLM budget/loop guard refused analysis"
+                                break
+                            probe_sig = (
+                                analysis.state,
+                                len(analysis.fields or []),
+                                tuple((f.get("label") or f.get("name") or "")[:20] for f in (analysis.fields or [])[:5]),
+                            )
+                            if probe_sig == prev_probe_sig:
+                                same_probe_count += 1
+                                if same_probe_count >= 2:
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code = "portal_stuck"
+                                    reason = f"Portal did not advance from '{analysis.step_label or analysis.state.value}' — use Open Portal"
+                                    break
+                            else:
+                                same_probe_count = 0
+                            prev_probe_sig = probe_sig
+
+                            if analysis.state == PageState.CAPTCHA:
+                                portal_mode = "auto_apply:blocked"
+                                issue_code = "captcha_or_mfa"
+                                reason = "CAPTCHA detected on portal — requires Open Portal"
+                                break
+
+                            if analysis.state == PageState.JOB_DESCRIPTION:
+                                res = await orch._click_apply_button(page, analysis, app_data, log)
+                                if res == "INTERVENTION":
+                                    is_live_open = False
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code = "job_closed"
+                                    reason = "No Apply button found — posting may have expired or changed"
+                                    break
+                                continue
+
+                            # Tighten SAP SuccessFactors / ATS gate: if analyst says FORM_STEP, check for email passcode/OTP first, then login/register gate!
+                            effective_state = analysis.state
+                            if effective_state in (PageState.FORM_STEP, PageState.REVIEW):
+                                body_low = (await page.inner_text("body"))[:3000].lower()
+                                has_passcode = (
+                                    "passcode" in body_low
+                                    or "verification code" in body_low
+                                    or await page.locator('input[aria-label*="passcode" i], input[placeholder*="passcode" i], label:has-text("Passcode")').count() > 0
+                                )
+                                if has_passcode:
+                                    effective_state = PageState.EMAIL_VERIFY
+                                    log.append(f"[PortalProbe] Detected email Passcode/OTP prompt inside {analysis.state.value} -> switching to email_verify")
+                                else:
+                                    has_pw_input = await page.locator('input[type="password"]:visible').count() > 0
+                                    has_create_acct = (
+                                        await page.locator('#fbclc_createAccountButton:visible, a:has-text("Create an account"):visible, button:has-text("Create Account"):visible').count() > 0
+                                    )
+                                    has_sign_in = (
+                                        await page.locator('button:has-text("Sign In"):visible, input[type="submit"][value*="Sign In" i]:visible, button:has-text("Log In"):visible').count() > 0
+                                    )
+                                    if has_pw_input and (has_create_acct or has_sign_in or "sign in" in body_low or "create an account" in body_low):
+                                        effective_state = PageState.REGISTER if (has_create_acct and not has_sign_in) else PageState.LOGIN
+                                        log.append(f"[PortalProbe] Detected auth gate inside {analysis.state.value} -> switching to {effective_state.value}")
+
+                            if effective_state in (PageState.LOGIN, PageState.REGISTER):
+                                analysis.state = effective_state
+                                res = await orch._handle_auth(page, analysis, app_data, log)
+                                if orch._new_account:
+                                    new_acct = orch._new_account
+                                body_low = (await page.inner_text("body"))[:3000].lower()
+                                log_low = " ".join(log[-6:]).lower()
+                                # If Workday/SuccessFactors blocked sign-in after registration, try IMAP email activation link first!
+                                if "confirm that you are not a robot" in (body_low + " " + log_low) or "confirm you are not a robot" in (body_low + " " + log_low):
+                                    portal_mode = "auto_apply:blocked"
+                                    issue_code = "captcha_or_mfa"
+                                    reason = "Portal registration requires CAPTCHA ('Confirm you are not a robot') — click Open Portal to register once"
+                                    break
+                                if "wrong email address or password or your account might be locked" in (body_low + " " + log_low):
+                                    if step < 4:
+                                        ev_res = await orch._handle_email_verify(page, analysis, app_data, log)
+                                        if ev_res == "CONTINUE":
+                                            continue
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code, reason = _classify_portal_issue(
+                                        body_low + " " + log_low,
+                                        "login_failed",
+                                        "Portal rejected credentials or account already exists with a different password — use Fix Login",
+                                    )
+                                    break
+                                if res == "INTERVENTION":
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code, reason = _classify_portal_issue(
+                                        body_low + " " + log_low,
+                                        "portal_auth_required",
+                                        "Portal login/registration requires manual intervention — use Fix Login",
+                                    )
+                                    break
+                                continue
+
+                            if effective_state == PageState.OVERLAY:
+                                dismissed_ov = await orch._dismiss_overlays(page, log)
+                                body_low = (await page.inner_text("body"))[:3000].lower()
+                                has_pw_input = await page.locator('input[type="password"]:visible').count() > 0
+                                if has_pw_input or "sign in" in body_low or "create account" in body_low or "register" in body_low or "anmelden" in body_low:
+                                    analysis.state = PageState.LOGIN
+                                    res = await orch._handle_auth(page, analysis, app_data, log)
+                                    if orch._new_account:
+                                        new_acct = orch._new_account
+                                    if res == "INTERVENTION":
+                                        portal_mode = "auto_apply:assisted"
+                                        issue_code = "portal_auth_required"
+                                        reason = f"Portal ({dom}) showed an account sign-in/registration modal — click Open Portal or Fix Login"
+                                        break
+                                    continue
+                                if not dismissed_ov:
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code = "portal_auth_required"
+                                    reason = f"Portal ({dom}) showed a modal prompt ('{analysis.step_label}') that requires manual interaction — click Open Portal"
+                                    break
+                                continue
+
+                            if effective_state == PageState.EMAIL_VERIFY:
+                                res = await orch._handle_email_verify(page, analysis, app_data, log)
+                                if res == "INTERVENTION":
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code = "email_verify_required"
+                                    reason = "Portal requires manual email verification — check inbox or Open Portal"
+                                    break
+                                continue
+
+                            if effective_state in (PageState.FORM_STEP, PageState.REVIEW):
+                                body_low = (await page.inner_text("body"))[:2500].lower()
+                                if any(k in body_low for k in ("captcha", "recaptcha", "hcaptcha", "verify you are human")):
+                                    portal_mode = "auto_apply:blocked"
+                                    issue_code = "captcha_or_mfa"
+                                    reason = "CAPTCHA detected on application form — requires Open Portal"
+                                else:
+                                    portal_mode = "auto_apply:full"
+                                    issue_code = None
+                                    reason = "Live application form & portal access verified — Ready for Run Auto"
+                                break
+
+                    except Exception as e:
+                        portal_mode = "auto_apply:assisted"
+                        issue_code = "portal_error"
+                        reason = f"Portal probe error ({str(e)[:80]}) — use Open Portal"
+                        log.append(f"[PortalProbe] Error: {e}")
+                    finally:
+                        await browser.close()
+
+                return {
+                    "is_live_open": is_live_open,
+                    "portal_mode": portal_mode,
+                    "issue_code": issue_code,
+                    "reason": reason,
+                    "new_account": new_acct,
+                    "final_domain": urlparse(final_url).netloc.lower() or urlparse(url).netloc.lower(),
+                    "log": log,
+                }
+
+            loop = asyncio.ProactorEventLoop() if sys.platform == "win32" else asyncio.new_event_loop()
+            asyncio.set_event_loop(loop)
+            try:
+                return loop.run_until_complete(_run_probe())
+            finally:
+                loop.close()
+
+        probe_res = await asyncio.get_event_loop().run_in_executor(None, _probe_sync)
+
+        # Persist verified portal account & updated auto_apply capability in DB
+        new_acct = probe_res.get("new_account")
+        mode_tag = f"{probe_res['portal_mode']} | {probe_res['reason']}"
+
+        if new_acct:
+            existing_acct = (
+                self.db.query(AutoApplyAccount)
+                .filter(
+                    AutoApplyAccount.user_id == application.user_id,
+                    AutoApplyAccount.platform_url == new_acct.get("platform_url", ""),
+                    # The URL alone is not an identity: EY and Endress+Hauser share
+                    # career5.successfactors.eu. Without the name, one company's new
+                    # password overwrote the other's saved one.
+                    AutoApplyAccount.platform_name == new_acct.get("platform_name", f"{co_name} ({dom})"),
+                )
+                .first()
+            )
+            if existing_acct:
+                # Same rule as run_automation: an attempt never overwrites credentials.
+                existing_acct.notes = mode_tag
+            else:
+                self.db.add(AutoApplyAccount(
+                    user_id=application.user_id,
+                    application_id=application.id,
+                    platform_name=new_acct.get("platform_name", f"{co_name} ({dom})"),
+                    platform_url=new_acct.get("platform_url", f"https://{dom}"),
+                    username=new_acct.get("username", user.email),
+                    password=new_acct.get("password", ""),
+                    notes=mode_tag,
+                ))
+        else:
+            # Update existing portal account notes with fresh double-check result if one exists (match final ATS domain, job domain, or company name)
+            from sqlalchemy import or_
+            from app.services.consolidator_resolver import is_shared_tenant_ats_host
+            final_dom = probe_res.get("final_domain") or dom
+            co_prefix = (co_name or "").split()[0] if co_name else dom
+            existing_acct = (
+                self.db.query(AutoApplyAccount)
+                .filter(
+                    AutoApplyAccount.user_id == application.user_id,
+                    # On a shared multi-employer host the host says nothing about
+                    # whose account it is — match the company only.
+                    (AutoApplyAccount.platform_name.ilike(f"%{co_prefix}%")
+                     if is_shared_tenant_ats_host(final_dom) or is_shared_tenant_ats_host(dom)
+                     else or_(
+                        AutoApplyAccount.platform_url.like(f"%{final_dom}%"),
+                        AutoApplyAccount.platform_url.like(f"%{dom}%"),
+                        AutoApplyAccount.platform_name.ilike(f"%{co_prefix}%"),
+                    )),
+                )
+                .first()
+            )
+            if existing_acct:
+                existing_acct.notes = mode_tag
+
+        # Update application status truthfully based on live probe (never overwrite needs_review)
+        issue_code = probe_res.get("issue_code")
+        if application.status != "needs_review":
+            if probe_res["portal_mode"] == "auto_apply:full":
+                application.status = "prepared"
+                application.intervention_message = None
+            else:
+                application.status = "requires_intervention"
+                application.intervention_message = (
+                    f"[{issue_code}] {probe_res['reason']}" if issue_code else probe_res["reason"]
+                )
+
+                # Send instant Telegram alert for login/auth blockers requiring human intervention
+                if issue_code in ("account_locked", "email_already_exists", "login_failed", "captcha_or_mfa", "sso_only", "portal_auth_required"):
+                    try:
+                        from app.services.whatsapp_notifier import send_whatsapp_alert
+                        alert_msg = (
+                            f"⚠️ *Portal Login Action Required*\n"
+                            f"*Company:* {co_name}\n"
+                            f"*Issue:* `{issue_code}`\n"
+                            f"*Details:* {probe_res['reason']}\n"
+                            f"*Portal:* {url}\n"
+                            f"Open Applying Engine → click *Fix Login* to update credentials & re-verify."
+                        )
+                        send_whatsapp_alert(alert_msg, dedupe_key=f"probe:{application.id}:{issue_code}")
+                    except Exception as te:
+                        logger.warning(f"Telegram alert failed during portal probe: {te}")
+
+        existing_log = json.loads(application.auto_apply_log or "[]")
+        existing_log.extend(probe_res.get("log", []))
+        application.auto_apply_log = json.dumps(existing_log[-50:])
+        self.db.commit()
+
+        return probe_res

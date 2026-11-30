@@ -23,6 +23,14 @@ def get_fernet() -> Fernet:
         return _fernet
 
     key = os.getenv("CREDENTIAL_ENCRYPTION_KEY")
+    if not key:
+        try:
+            from dotenv import load_dotenv
+            root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+            load_dotenv(os.path.join(root, ".env"))
+            key = os.getenv("CREDENTIAL_ENCRYPTION_KEY")
+        except Exception:
+            pass
 
     if not key:
         raise RuntimeError(

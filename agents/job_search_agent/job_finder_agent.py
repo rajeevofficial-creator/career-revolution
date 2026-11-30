@@ -15,13 +15,21 @@ import logging
 import asyncio
 import re
 from datetime import datetime, timedelta
-from typing import Dict, List, Any, Optional
+from typing import Dict, List, Any, Optional, Tuple
 from sqlalchemy import func, or_, and_
 from sqlalchemy.orm import Session
 
 from app.models.database import JobOpportunity, JobSource, User, UserProfile, JobMatch
 from app.services.llm_analysis import LLMAnalysisService
-from app.config import settings
+from app.services.job_liveness import JobLivenessService, UNKNOWN as LIVENESS_UNKNOWN
+from app.services.job_retirement import (
+    confirm_and_retire_suspects,
+    revive_reappeared_job,
+    successful_source_ids,
+    sweep_absent_jobs,
+)
+from app.services.posting_capture import DATE_ESTIMATED, DATE_EXACT
+from app.config import settings, ALIGNMENT_SCORE_FLOOR
 
 logger = logging.getLogger(__name__)
 
@@ -71,6 +79,104 @@ JUNK_KEYWORDS = {
     "apply now", "work at",
 }
 
+# Professional domains unrelated to a technology career. Matched against the
+# job TITLE only, as positive evidence, by the Stage 2 eligibility gate.
+#
+# Two groups, because they fail differently:
+#   - worker roles      — wrong discipline AND wrong level
+#   - leadership roles  — right level, wrong discipline. These are the dangerous
+#     ones: "Creative Director" collects the seniority bonus and matches
+#     "director" from an "IT Director" target, scoring high on a role that has
+#     nothing to do with technology.
+UNRELATED_DOMAINS = [
+    # Worker / individual-contributor roles in other disciplines
+    "küchenmitarbeiter", "gastronomie", "gastronomy", "verkaufsmitarbeiter",
+    "verkäufer", "reinigung", "pflegedienst", "pflegekraft", "bauleiter",
+    "bauarbeiter", "audit manager", "financial advisory", "restrukturierung",
+    "sozialpädagogische", "social institution director", "payroll expert",
+
+    # Leadership roles in other disciplines — the title carries a seniority
+    # word, so only the discipline qualifier distinguishes them.
+    "creative director", "art director", "artistic director",
+    "sales director", "marketing director", "brand director",
+    "hr director", "human resources director", "people director",
+    "finance director", "legal director", "medical director",
+    "nursing director", "clinical director", "facilities director",
+    "kreativdirektor", "vertriebsleiter", "marketingleiter",
+    "personalleiter", "verkaufsleiter", "pflegedienstleitung",
+]
+
+# ---------------------------------------------------------------------------
+# Title matching
+# ---------------------------------------------------------------------------
+# A job title carries two independent facts: WHAT the discipline is, and HOW
+# SENIOR the role is. Matching them separately is what lets "IT Infrastructure
+# Director" match an "IT Director" target while "Creative Director" does not.
+#
+# Matching the target title as a contiguous phrase — the previous behaviour —
+# fired on 1 job in 1,919, because real postings almost never phrase it exactly:
+# "Director of IT", "Head of Information Technology" and "Chief Technology
+# Officer" all missed.
+
+SENIORITY_TOKENS = {
+    "director", "head", "chief", "vp", "vice", "president", "lead", "leader",
+    "principal", "manager", "officer", "leiter", "leitung", "direktor",
+    "bereichsleiter", "abteilungsleiter", "geschäftsführer", "vorstand",
+    "responsable", "responsabile", "cio", "cto", "cdo", "ciso",
+}
+
+#: Discipline synonyms. The key is a token that may appear in a target title;
+#: the value is every token that means the same discipline in a posting.
+DISCIPLINE_SYNONYMS: Dict[str, set] = {
+    "it": {"it", "ict", "informatik", "information", "technology", "tech",
+           "technical", "digital", "informatique", "informatica", "cio", "cto", "cdo", "ciso", "ai", "data", "cloud", "enterprise", "architecture"},
+    "technology": {"technology", "tech", "it", "ict", "technical", "digital",
+                   "informatik", "information"},
+    "digital": {"digital", "digitalisierung", "it", "technology", "tech"},
+    "data": {"data", "daten", "analytics", "analytique"},
+    "security": {"security", "cyber", "cybersecurity", "sicherheit", "infosec"},
+    "infrastructure": {"infrastructure", "infrastruktur", "platform", "cloud"},
+    "engineering": {"engineering", "engineer", "technik"},
+    "operations": {"operations", "operational", "betrieb", "ops"},
+    "software": {"software", "development", "entwicklung"},
+    "product": {"product", "produkt"},
+    "project": {"project", "projekt", "programme", "program"},
+}
+
+
+def _title_tokens(text: str) -> set:
+    """Lower-cased word tokens, whole words only (§5 invariant 4)."""
+    return set(re.findall(r"[a-zäöüéèàç]+", (text or "").lower()))
+
+
+def split_target_title(target: str) -> Tuple[set, set]:
+    """
+    Split a target job title into (seniority tokens, discipline tokens).
+
+    "IT Director" -> ({"director"}, {"it", "ict", "technology", ...})
+    The discipline set is expanded through DISCIPLINE_SYNONYMS so a posting may
+    use any equivalent word.
+    """
+    tokens = _title_tokens(target)
+    seniority = tokens & SENIORITY_TOKENS
+    disciplines: set = set()
+    for tok in tokens - SENIORITY_TOKENS:
+        if len(tok) < 2:
+            continue
+        disciplines |= DISCIPLINE_SYNONYMS.get(tok, {tok})
+    return seniority, disciplines
+
+
+#: A real job title is short. Anything longer is a scraped card or a paragraph
+#: of body text that a selector picked up by mistake.
+MAX_TITLE_CHARS = 120
+
+#: "2 days ago", "3 hours ago" — a listing card's timestamp, never part of a
+#: title. Its presence proves the whole card was captured.
+RELATIVE_DATE_IN_TITLE = re.compile(
+    r"\b\d+\s+(?:day|hour|week|month|minute)s?\s+ago\b", re.I)
+
+
 GENERIC_SECTION_TITLES = {
     "vacancies", "jobs", "positions", "openings", "stellen",
     "stellenangebote", "search open", "karriere",
@@ -107,6 +213,17 @@ CITY_MAP: Dict[str, List[str]] = {
 }
 
 
+_KW_PATTERN_CACHE: Dict[str, re.Pattern] = {}
+
+
+def _get_kw_pattern(k: str) -> re.Pattern:
+    pat = _KW_PATTERN_CACHE.get(k)
+    if pat is None:
+        pat = re.compile(r"(?<!\w)" + re.escape(k) + r"(?!\w)")
+        _KW_PATTERN_CACHE[k] = pat
+    return pat
+
+
 class JobFinderAgent:
     """Two-phase job discovery: ingest first, align later."""
 
@@ -118,16 +235,34 @@ class JobFinderAgent:
     # PHASE 1 — Raw ingestion (no user context)
     # =========================================================================
 
-    async def ingest_jobs(self, country: str) -> Dict[str, Any]:
+    async def ingest_jobs(
+        self, country: str, capture_details: bool = True, task=None,
+        productive_only: bool = False,
+    ) -> Dict[str, Any]:
         """
-        Download all live jobs from every validated source for *country*.
-        Applies quality filters (noise, junk, CJK, location sanity).
-        Persists JobOpportunity rows (user_id=None, relevance_score=0).
-        Returns ingestion statistics.
+        Capture what is published in *country* right now.
+
+        Two steps, one stage:
+          1a  discover listings from every validated source, apply quality
+              filters (noise, junk, CJK, location sanity), and persist
+              JobOpportunity rows (user_id=None).
+          1b  for postings whose source gave us only a title and a link, fetch
+              the posting itself to capture its body text, its real publication
+              date, and whether it is still accepting applications.
+
+        Set `capture_details=False` to run discovery alone — used by tests and
+        by callers that want to stage the fetch separately. Leaving it off in
+        production reproduces the original defect: a catalogue of links with no
+        text to score.
+        Set `productive_only=True` for high-frequency (e.g. twice-daily) fast
+        refreshes to crawl only sources with `maturity_level` in
+        `('qualified', 'validated', 'new')`, skipping known `unreachable` /
+        `unproductive` sources so the run finishes in 2–4 minutes.
         """
         from app.services.ingestion_service import IngestionService
 
         # Load all active, non-invalid sources for this country
+        from app.services.consolidator_resolver import source_is_consolidator
         sources_query = (
             self.db.query(JobSource)
             .filter(
@@ -135,9 +270,18 @@ class JobFinderAgent:
                 JobSource.maturity_level != "invalid",
             )
         )
+        if productive_only:
+            sources_query = sources_query.filter(
+                JobSource.maturity_level.in_(["qualified", "validated", "new"])
+            )
         if country:
             sources_query = sources_query.filter(JobSource.country == country)
         active_sources = sources_query.all()
+
+        # Crawl Direct Employer ATS Career Pages first, then Consolidators/Job Boards
+        active_sources.sort(
+            key=lambda s: (1 if source_is_consolidator(s) else 0, s.id or 0)
+        )
 
         if not active_sources:
             logger.warning(f"No active sources found for country={country}")
@@ -148,7 +292,8 @@ class JobFinderAgent:
         fallback_source_id = active_sources[0].id
 
         sources_for_ingestion = [
-            {"name": s.name, "url": s.url, "source_type": s.source_type, "id": s.id}
+            {"name": s.name, "url": s.url, "source_type": s.source_type,
+             "source_role": s.source_role, "id": s.id}
             for s in active_sources
         ]
 
@@ -177,17 +322,35 @@ class JobFinderAgent:
         new_count = 0
         updated_count = 0
 
+        # One timestamp for the whole run, not per row. The retirement sweep
+        # compares last_seen_at against a run boundary, so every job seen in
+        # this run must carry the same value or the comparison is ambiguous.
+        now = datetime.utcnow()
+
+        revived_count = 0
+
+        # Postings whose source handed us no body text. These get a detail
+        # fetch below — the step that used to be a separate manual
+        # "enrichment" button and therefore almost never ran.
+        needs_capture: List[int] = []
+
         for candidate in unique_results:
             job_url = candidate.url
             source_db_id = getattr(candidate, "source_db_id", None) or fallback_source_id
 
-            # --- Title / company split ---
-            raw_title = candidate.title or ""
-            if "@" in raw_title:
-                job_title = raw_title.split("@")[0].strip()
-                company_name = raw_title.split("@")[-1].strip()
-            else:
-                job_title = raw_title.strip()
+            # --- Title / company ---
+            # `company` is now carried as its own field on SearchResult.
+            # The "Title @ Company" packing is still accepted for any scraper
+            # that has not been migrated, but is no longer how the employer is
+            # communicated — splitting it recorded the *portal* as the employer.
+            job_title = (candidate.title or "").strip()
+            company_name = (getattr(candidate, "company", None) or "").strip()
+
+            if not company_name and "@" in job_title:
+                head, _, tail = job_title.partition("@")
+                job_title, company_name = head.strip(), tail.strip()
+
+            if not company_name:
                 company_name = "Unknown"
 
             t_lower = job_title.lower()
@@ -195,6 +358,26 @@ class JobFinderAgent:
 
             # 1. Junk URL / title
             if any(w in t_lower for w in JUNK_KEYWORDS) or any(w in u_lower for w in JUNK_KEYWORDS):
+                continue
+
+            # 1b. Category Landing Page Filter (e.g. "Business Applications IT Manager Jobs" or category URLs)
+            t_clean = t_lower.strip()
+            if t_clean.endswith(" jobs") or " jobs in " in t_clean or "saved jobs" in t_clean or "all jobs" in t_clean:
+                continue
+            if "nigelfrank.com/microsoft-" in u_lower or "/mypage/saved-jobs" in u_lower or "germantechjobs.de/jobs/" in u_lower:
+                continue
+
+            # 1c. Scraped job CARD rather than a title.
+            #     Some boards render the whole card as one anchor, so the
+            #     "title" arrives as
+            #     "2 days ago Python AI Engineer American CyberSystems Concord,
+            #      CA, United States Expert $156k-166k".
+            #     Measured: 24 such rows from one source, all US jobs in a Swiss
+            #     registry. They also poison scoring, because a card contains
+            #     enough words to match almost any profile signal.
+            if len(job_title) > MAX_TITLE_CHARS:
+                continue
+            if RELATIVE_DATE_IN_TITLE.search(job_title):
                 continue
 
             # 2. CJK characters → non-target market leak
@@ -218,14 +401,22 @@ class JobFinderAgent:
                 continue
 
             # --- Extract metadata from job content (no profile needed) ---
-            loc = self._detect_location(job_title, candidate.snippet or "", country)
-            metadata = self._detect_job_metadata(job_title, candidate.snippet or "")
+            # Prefer a real posting body over the listing teaser: attribute
+            # detection reads this text, and a snippet rarely says whether a
+            # role is hybrid or permanent, which is why 96% of stored jobs had
+            # no work_mode.
+            candidate_desc = getattr(candidate, "description", None)
+            detect_text = candidate_desc or candidate.snippet or ""
+            loc = self._detect_location(job_title, detect_text, country)
+            metadata = self._detect_job_metadata(job_title, detect_text)
 
             # --- Upsert JobOpportunity (shared market record) ---
             try:
                 existing = self.db.query(JobOpportunity).filter(
                     JobOpportunity.application_url == job_url
                 ).first()
+
+                candidate_posted = getattr(candidate, "posted_at", None)
 
                 if not existing:
                     new_job = JobOpportunity(
@@ -238,29 +429,71 @@ class JobFinderAgent:
                         work_mode=metadata["work_mode"],
                         experience_level=metadata["experience_level"],
                         application_url=job_url,
-                        description=candidate.snippet or "",
-                        relevance_score=0,
+                        # A real posting body when the source gave us one, else
+                        # None. The snippet is NOT stored as a description —
+                        # doing that is what made 93% of the catalogue
+                        # unscoreable. Postings left without one are picked up
+                        # by the detail-capture pass below.
+                        description=candidate_desc or None,
+                        posted_at=candidate_posted,
+                        date_confidence=DATE_EXACT if candidate_posted else DATE_ESTIMATED,
                         is_live=True,
                         is_verified=False,
-                        first_seen_at=datetime.utcnow(),
+                        first_seen_at=now,
+                        last_seen_at=now,
                     )
                     self.db.add(new_job)
                     self.db.flush()
                     new_count += 1
+                    if not new_job.description:
+                        needs_capture.append(new_job.id)
                 else:
                     # Enrich existing record with better data where available
                     curr_loc = (existing.location or "").strip().lower()
                     new_loc = loc.strip().lower()
                     if curr_loc in ("", country.lower(), "unknown") and new_loc not in ("", country.lower(), "unknown"):
                         existing.location = loc
-                    if existing.job_type in (None, "Permanent") and metadata["job_type"] != "Permanent":
-                        existing.job_type = metadata["job_type"]
-                    if existing.work_mode in (None, "Hybrid") and metadata["work_mode"] != "Hybrid":
-                        existing.work_mode = metadata["work_mode"]
-                    if existing.experience_level in (None, "Mid-Senior Level") and metadata["experience_level"] != "Mid-Senior Level":
-                        existing.experience_level = metadata["experience_level"]
-                    if len(candidate.snippet or "") > len(existing.description or ""):
-                        existing.description = candidate.snippet
+                    # Fill in attributes only where we now have evidence and
+                    # the stored record has none. Never overwrite a known
+                    # value with a guess, and never guess at all (the detector
+                    # returns None when the text says nothing).
+                    for field in ("job_type", "work_mode", "experience_level"):
+                        if metadata[field] and not getattr(existing, field):
+                            setattr(existing, field, metadata[field])
+
+                    # Still on its source in this run. This is the signal the
+                    # retirement sweep reads; a job that stops appearing here
+                    # is how we learn the employer took it down.
+                    existing.last_seen_at = now
+
+                    # Back on the board after we had closed it for absence —
+                    # the sweep's inference was wrong, so reverse it. Also
+                    # clears the strike counter for jobs that are simply still
+                    # listed.
+                    if revive_reappeared_job(existing):
+                        revived_count += 1
+
+                    # Only ever upgrade the description. The old rule compared
+                    # against the snippet and so could overwrite a captured
+                    # 8,000-character posting with a 40-character teaser.
+                    if candidate_desc and len(candidate_desc) > len(existing.description or ""):
+                        existing.description = candidate_desc
+
+                    # A real publication date from the source beats an estimate.
+                    if candidate_posted and (
+                        existing.posted_at is None
+                        or existing.date_confidence != DATE_EXACT
+                    ):
+                        existing.posted_at = candidate_posted
+                        existing.date_confidence = DATE_EXACT
+                    elif not existing.date_confidence:
+                        existing.date_confidence = (
+                            DATE_EXACT if existing.posted_at else DATE_ESTIMATED
+                        )
+
+                    if not (existing.description or "").strip():
+                        needs_capture.append(existing.id)
+
                     updated_count += 1
 
                 self.db.commit()
@@ -269,7 +502,41 @@ class JobFinderAgent:
                 self.db.rollback()
                 logger.error(f"Error saving job {job_url}: {e}")
 
-        logger.info(f"Phase 1 complete — new={new_count}, updated={updated_count}")
+        logger.info(
+            f"Phase 1 discovery complete — new={new_count}, updated={updated_count}, "
+            f"revived={revived_count}, awaiting detail capture={len(needs_capture)}"
+        )
+
+        capture_stats = {}
+        if capture_details and needs_capture:
+            capture_stats = await self._capture_posting_details(
+                needs_capture, task=task, country=country)
+
+        # Stage 2 — retire postings that have left their source. Runs on the
+        # RAW results, not the filtered ones: a listing that our quality filters
+        # dropped still proves the source responded, and gating retirement on a
+        # source's crawl succeeding is the guard that stops one broken selector
+        # from closing an employer's whole catalogue.
+        if task:
+            task.progress(0, "Checking for withdrawn postings…")
+        sweep_stats = sweep_absent_jobs(
+            self.db,
+            ok_source_ids=successful_source_ids(ingested),
+            run_started_at=now,
+        )
+
+        # Absence only nominates suspects; the posting page decides. Without this
+        # confirmation step the sweep retired 714 jobs of which a sample was 25/25
+        # still open — paginated portals drop postings from their listings long
+        # before closing them.
+        suspects = sweep_stats.get("suspects") or []
+        if suspects:
+            if task:
+                task.progress(0, f"Confirming {len(suspects)} withdrawn postings…")
+            sweep_stats["confirmation"] = await confirm_and_retire_suspects(
+                self.db, suspects
+            )
+            sweep_stats["retired"] = sweep_stats["confirmation"].get("retired", 0)
 
         return {
             "status": "completed",
@@ -279,7 +546,173 @@ class JobFinderAgent:
             "unique_candidates": len(unique_results),
             "new_jobs": new_count,
             "updated_jobs": updated_count,
+            "revived_jobs": revived_count,
+            "capture": capture_stats,
+            "retirement": sweep_stats,
         }
+
+    # -------------------------------------------------------------------------
+    # PHASE 1b — Detail capture
+    # -------------------------------------------------------------------------
+
+    async def _capture_posting_details(
+        self, job_ids: List[int], task=None, max_concurrent: int = 8,
+        country: Optional[str] = None,
+    ) -> Dict[str, Any]:
+        """
+        Fetch the real posting for jobs whose source gave us only a link.
+
+        This is part of capture, not an optional enhancement. A job with no
+        body text cannot be scored on skills, domain, seniority evidence or
+        location — four of the seven alignment signals — so it sits at the base
+        score forever and never clears the visibility floor. On a real 1,528-job
+        database the split was stark: jobs with real text averaged 64.0, jobs
+        without averaged 12.1. The ranking was reporting our fetch coverage.
+
+        The same fetch also decides whether the posting is still accepting
+        applications, and records its real publication date.
+        """
+        from app.services.job_refinement import apply_refinement, refine
+        from app.services.job_structure import extract_salary
+        from app.services.posting_capture import PostingCaptureService
+
+        jobs = (
+            self.db.query(JobOpportunity)
+            .filter(JobOpportunity.id.in_(job_ids))
+            .all()
+        )
+        if not jobs:
+            return {"attempted": 0}
+
+        by_url = {j.application_url: j for j in jobs if j.application_url}
+        urls = list(by_url.keys())
+
+        logger.info(f"Phase 1b — capturing detail for {len(urls)} postings")
+        if task:
+            # Re-base the progress denominator: step 1a counted sources, this
+            # step counts postings. Without this the bar reads "1200 of 231".
+            task.set_total(len(urls))
+            task.progress(0, f"Capturing {len(urls)} postings")
+
+        service = PostingCaptureService()
+        liveness = JobLivenessService()
+
+        def _progress(done: int, total: int) -> None:
+            if task:
+                task.progress(done, f"Captured {done}/{total} postings")
+
+        captured = await service.capture_many(
+            urls, max_concurrent=max_concurrent, on_progress=_progress
+        )
+
+        stats = {
+            "attempted": len(urls),
+            "described": 0,
+            "dates_found": 0,
+            "companies_fixed": 0,
+            "locations_fixed": 0,
+            "closed": 0,
+            "unreachable": 0,
+            "attributes_filled": 0,
+            "salaries_found": 0,
+            "refined": 0,
+        }
+
+        for url, result in captured.items():
+            job = by_url.get(url)
+            if job is None:
+                continue
+
+            if result.description and len(result.description) > len(job.description or ""):
+                job.description = result.description
+                stats["described"] += 1
+
+            if result.posted_at and job.date_confidence != DATE_EXACT:
+                job.posted_at = result.posted_at
+                job.date_confidence = DATE_EXACT
+                stats["dates_found"] += 1
+
+            # A portal scrape cannot see the employer from a listing page, so
+            # "Unknown" is common and the posting page is where it gets fixed.
+            if result.company and (job.company or "").strip().lower() in ("", "unknown"):
+                job.company = result.company[:255]
+                stats["companies_fixed"] += 1
+
+            # Never overwrite a known city with the crawl country fallback.
+            if result.location and (job.location or "").strip().lower() in (
+                "", "unknown",
+            ):
+                job.location = result.location[:255]
+                stats["locations_fixed"] += 1
+
+            # Re-derive the inferred attributes from the body we just fetched.
+            #
+            # Stage 1 could only read the listing teaser, and a teaser almost
+            # never says whether a role is hybrid or permanent — which is why
+            # `work_mode` was populated on 2.7% of 2,583 live jobs while 85% of
+            # them held a real posting body. We had already paid for the answer
+            # and never re-read it (§0.5).
+            #
+            # Fill-only, never overwrite: a value already set came from evidence
+            # too, and a body that happens not to repeat it is not evidence
+            # against it (§5 invariant 2 — unknown is not known-not-matching).
+            if result.description:
+                meta = self._detect_job_metadata(job.title or "", result.description)
+                for field in ("job_type", "work_mode", "experience_level"):
+                    if getattr(job, field) is None and meta[field] is not None:
+                        setattr(job, field, meta[field])
+                        stats["attributes_filled"] += 1
+
+                if not (job.salary_range or "").strip():
+                    salary = extract_salary(result.description)
+                    if salary:
+                        job.salary_range = salary[:100]
+                        stats["salaries_found"] += 1
+
+                # Stage 1c — what the body IMPLIES: seniority from a stated
+                # years-of-experience requirement, a workload from a Swiss
+                # Pensum, the city from an address line.
+                #
+                # No corpus statistics are passed here, so `decision_keywords`
+                # falls back to frequency alone. That is deliberate: document
+                # frequency is a property of the whole catalogue and cannot be
+                # computed from one posting mid-crawl. `scripts/refine_jobs.py`
+                # re-runs this pass with real corpus statistics, which is where
+                # the keyword list gets its quality.
+                refinement = refine(
+                    title=job.title or "",
+                    description=result.description,
+                    country=country,
+                    salary_range=job.salary_range,
+                    existing_level=job.experience_level,
+                )
+                filled = apply_refinement(job, refinement)
+                if filled:
+                    job.refined_at = datetime.utcnow()
+                    stats["refined"] += 1
+
+            job.enriched_at = datetime.utcnow()
+
+            # Closure is decided by the liveness module's own rules and applied
+            # through its two-strike policy, so capture cannot retire a job on
+            # weaker evidence than the sweep would require.
+            if result.accepting == LIVENESS_UNKNOWN:
+                stats["unreachable"] += 1
+            else:
+                retired = liveness.apply_verdict(self.db, job, result.verdict())
+                if retired:
+                    job.closed_reason = result.accepting_reason[:255]
+                    job.closed_at = datetime.utcnow()
+                    stats["closed"] += 1
+
+        try:
+            self.db.commit()
+        except Exception as e:
+            self.db.rollback()
+            logger.error(f"Phase 1b commit failed: {e}")
+
+        logger.info(f"Phase 1b complete — {stats}")
+        return stats
 
     # =========================================================================
     # PHASE 2 — User alignment (scoring + JobMatch)
@@ -299,68 +732,95 @@ class JobFinderAgent:
         if not profile:
             return {"status": "error", "message": "User profile not found"}
 
-        # All live jobs from the last 14 days
-        cutoff = datetime.utcnow() - timedelta(days=14)
+        # EVERY live job. There is deliberately no age window here.
+        #
+        # Alignment used to filter on `first_seen_at >= now - 90 days`, which
+        # stranded 679 eligible matches: they sat outside the window holding a
+        # score of 0, and the only query that could have refreshed them excluded
+        # them by construction. Staleness is not alignment's job — Stage 1
+        # records when a posting was published and Stage 2 retires the ones that
+        # left their source, so `is_live` is the correct and sufficient bound.
         jobs = (
             self.db.query(JobOpportunity)
-            .filter(
-                JobOpportunity.is_live == True,
-                JobOpportunity.first_seen_at >= cutoff,
-            )
+            .filter(JobOpportunity.is_live == True)
             .all()
         )
 
         logger.info(f"Phase 2 — scoring {len(jobs)} jobs for user {user_id}")
 
+        # Governance is profile-level, not job-level — load it once rather
+        # than re-deriving it inside the scorer for every one of N jobs.
+        gov = self._get_governance(user_id)
+
+        # Pre-load existing matches in one query instead of one SELECT per job.
+        existing_by_job = {
+            m.job_opportunity_id: m
+            for m in self.db.query(JobMatch).filter(JobMatch.user_id == user_id).all()
+        }
+
         new_matches = 0
         updated_matches = 0
+        eligible_count = 0
         top_score = 0
 
+        update_mappings = []
         for job in jobs:
-            score = self._calculate_heuristic_score(
-                job.title, job.description or "", profile
+            # Stage 2 — eligibility gate (is this a candidate at all?)
+            eligible, reason = self._evaluate_eligibility(
+                job.title, self._scoring_text(job), profile, gov
             )
-            top_score = max(top_score, score)
 
-            existing_match = self.db.query(JobMatch).filter(
-                JobMatch.job_opportunity_id == job.id,
-                JobMatch.user_id == user_id,
-            ).first()
+            # Stage 4 — alignment (how well does it fit?). Computed for EVERY
+            # job, eligible or not.
+            score = self._calculate_alignment_score(
+                job.title, self._scoring_text(job), profile, gov
+            )
+
+            if eligible:
+                eligible_count += 1
+                top_score = max(top_score, score)
+
+            existing_match = existing_by_job.get(job.id)
 
             if not existing_match:
                 self.db.add(JobMatch(
                     user_id=user_id,
                     job_opportunity_id=job.id,
-                    relevance_score=score,
+                    alignment_score=score,
+                    is_eligible=eligible,
+                    eligibility_reason=reason,
                     is_verified=False,
-                    match_notes=f"Heuristic: {score}%",
+                    match_notes=f"Alignment: {score}%" if eligible else (reason or "Not eligible"),
                 ))
                 new_matches += 1
             else:
-                existing_match.relevance_score = score
+                update_mappings.append({
+                    "id": existing_match.id,
+                    "alignment_score": score,
+                    "is_eligible": eligible,
+                    "eligibility_reason": reason,
+                })
                 updated_matches += 1
 
-            if new_matches % 100 == 0 and new_matches > 0:
-                self.db.flush()
-
+        if update_mappings:
+            self.db.bulk_update_mappings(JobMatch, update_mappings)
         self.db.commit()
 
         # Optional LLM deep-check on top candidates
         deep_verified = 0
         if deep_check:
-            deep_verified = await self._deep_check_top_candidates(
-                user_id, profile, cutoff
-            )
+            deep_verified = await self._deep_check_top_candidates(user_id, profile)
 
         logger.info(
-            f"Phase 2 complete — new_matches={new_matches}, "
-            f"updated={updated_matches}, top_score={top_score}, "
-            f"deep_verified={deep_verified}"
+            f"Phase 2 complete — scored={len(jobs)}, eligible={eligible_count}, "
+            f"new_matches={new_matches}, updated={updated_matches}, "
+            f"top_score={top_score}, deep_verified={deep_verified}"
         )
 
         return {
             "status": "completed",
             "jobs_scored": len(jobs),
+            "eligible_count": eligible_count,
             "new_matches": new_matches,
             "updated_matches": updated_matches,
             "top_score": top_score,
@@ -368,11 +828,22 @@ class JobFinderAgent:
         }
 
     async def _deep_check_top_candidates(
-        self, user_id: int, profile: UserProfile, cutoff: datetime
+        self, user_id: int, profile: UserProfile, limit: int = 20,
     ) -> int:
-        """Run LLM alignment on top-scoring candidates not yet verified."""
+        """
+        Fetch the real posting text for top candidates, persist it, re-score,
+        then run the LLM alignment check.
+
+        The fetched page text used to be discarded after the LLM call. Most
+        scraped rows carry no description at all, so the heuristic scorer was
+        working from the job title alone — persisting the text here means every
+        later scoring pass, and the Applying Engine downstream, sees the real
+        requirements instead of an empty string.
+        """
         from app.services.extraction_service import ExtractionService
         extractor = ExtractionService()
+
+        gov = self._get_governance(user_id)
 
         top_matches = (
             self.db.query(JobMatch, JobOpportunity)
@@ -380,30 +851,62 @@ class JobFinderAgent:
             .filter(
                 JobMatch.user_id == user_id,
                 JobMatch.is_verified == False,
-                JobMatch.relevance_score >= 55,
-                JobOpportunity.first_seen_at >= cutoff,
+                or_(JobMatch.is_eligible == True, JobMatch.is_eligible.is_(None)),
+                JobOpportunity.is_live == True,
             )
-            .order_by(JobMatch.relevance_score.desc())
-            .limit(20)
+            # NULLs last: an unscored row is not a top candidate, but it must not
+            # sort as if it scored zero either.
+            .order_by(JobMatch.alignment_score.desc().nullslast())
+            .limit(limit)
             .all()
         )
 
         verified = 0
+        enriched = 0
+
         for match, job in top_matches:
             try:
                 md = await extractor.extract_markdown(job.application_url)
+
+                # Persist the real posting text so it benefits every future
+                # scoring pass, not just this one LLM call.
+                if md and len(md) > len(job.description or ""):
+                    job.description = md[:20000]
+                    enriched += 1
+
+                    # Re-derive attributes and re-rank now that we have text.
+                    meta = self._detect_job_metadata(job.title, md)
+                    for field in ("job_type", "work_mode", "experience_level"):
+                        if meta[field]:
+                            setattr(job, field, meta[field])
+
+                    eligible, reason = self._evaluate_eligibility(
+                        job.title, md, profile, gov
+                    )
+                    match.is_eligible = eligible
+                    match.eligibility_reason = reason
+                    # Always scored — the fourth and last of the sites that used
+                    # to suppress the score for ineligible rows.
+                    match.alignment_score = self._calculate_alignment_score(
+                        job.title, md, profile, gov
+                    )
+
                 if not md:
                     md = f"Title: {job.title}\n{job.description or ''}"
+
                 analysis = await self._verify_alignment_robust(md, profile)
                 if isinstance(analysis, dict) and analysis.get("page_type") == "single_job":
                     match.is_verified = True
-                    match.relevance_score = analysis.get("match_score", match.relevance_score)
+                    match.alignment_score = analysis.get("match_score", match.alignment_score)
                     match.match_notes = analysis.get("reason", "")
                     verified += 1
             except Exception as e:
                 logger.debug(f"Deep-check failed for {job.application_url}: {e}")
 
         self.db.commit()
+        logger.info(
+            f"Deep-check — {enriched} descriptions enriched, {verified} LLM-verified"
+        )
         return verified
 
     # =========================================================================
@@ -420,9 +923,11 @@ class JobFinderAgent:
         if not profile:
             return {"status": "error", "message": "User profile not found"}
 
-        query = self.db.query(JobOpportunity).filter(
-            JobOpportunity.first_seen_at >= datetime.utcnow() - timedelta(days=30)
-        )
+        # Live jobs only — no age window, for the reason given in
+        # align_jobs_to_user(). "Target Scoring" and "Refresh Jobs" must agree
+        # about which jobs exist, or the two buttons produce different answers
+        # from the same data.
+        query = self.db.query(JobOpportunity).filter(JobOpportunity.is_live == True)
         if source_country:
             query = (
                 query
@@ -431,137 +936,483 @@ class JobFinderAgent:
             )
         jobs = query.all()
 
+        gov = self._get_governance(user_id)
+        existing_by_job = {
+            m.job_opportunity_id: m
+            for m in self.db.query(JobMatch).filter(JobMatch.user_id == user_id).all()
+        }
+
         count = 0
+        eligible_count = 0
+        update_mappings = []
         for job in jobs:
-            score = self._calculate_heuristic_score(
-                job.title, job.description or "", profile
+            eligible, reason = self._evaluate_eligibility(
+                job.title, self._scoring_text(job), profile, gov
             )
-            match = self.db.query(JobMatch).filter(
-                JobMatch.user_id == user_id,
-                JobMatch.job_opportunity_id == job.id,
-            ).first()
+            # Always scored — see align_jobs_to_user() for why suppressing the
+            # score for ineligible rows was wrong.
+            score = self._calculate_alignment_score(
+                job.title, self._scoring_text(job), profile, gov
+            )
+            if eligible:
+                eligible_count += 1
+
+            match = existing_by_job.get(job.id)
             if match:
-                match.relevance_score = score
+                update_mappings.append({
+                    "id": match.id,
+                    "alignment_score": score,
+                    "is_eligible": eligible,
+                    "eligibility_reason": reason,
+                })
             else:
                 self.db.add(JobMatch(
                     user_id=user_id,
                     job_opportunity_id=job.id,
-                    relevance_score=score,
+                    alignment_score=score,
+                    is_eligible=eligible,
+                    eligibility_reason=reason,
                     is_verified=False,
                 ))
             count += 1
-            if count % 50 == 0:
-                self.db.flush()
 
+        if update_mappings:
+            self.db.bulk_update_mappings(JobMatch, update_mappings)
         self.db.commit()
-        return {"status": "success", "scored_count": count}
+        return {
+            "status": "success",
+            "scored_count": count,
+            "eligible_count": eligible_count,
+        }
 
     # =========================================================================
     # Private helpers
     # =========================================================================
 
-    def _calculate_heuristic_score(
-        self, title: str, snippet: str, profile: UserProfile
+    def _calculate_alignment_score(
+        self, title: str, snippet: str, profile: UserProfile,
+        gov: Optional[Dict[str, Any]] = None,
     ) -> int:
+        """
+        Stage 4 — ALIGNMENT ONLY. Returns 0-100 for how well this job fits
+        this profile.
+
+        Measures profile fit and nothing else. Not data quality, not freshness,
+        not eligibility — `_evaluate_eligibility` owns that, and callers must
+        score every job regardless of its verdict.
+
+        Never returns a value meaning "unknown": the floor is BASE_SCORE, so 0 is
+        unreachable from a real assessment. That is deliberate, and it is what
+        lets a stored NULL mean "not yet scored" without ambiguity. Do not add a
+        `return 0` path.
+
+        Thin wrapper over `explain_alignment_score()`, which owns the rules. The
+        two must never be separate implementations: an explanation that can drift
+        from the score it explains is worse than no explanation, because it is
+        trusted.
+        """
+        return self.explain_alignment_score(title, snippet, profile, gov)["score"]
+
+    def explain_alignment_score(
+        self, title: str, snippet: str, profile: UserProfile,
+        gov: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        """
+        The alignment score AND the reason for it.
+
+        Returns the final score plus every component that contributed, so a
+        ranking can be audited instead of taken on trust. Before this existed a
+        score was an opaque number: "Creative director scores 98" was observable,
+        but WHY it scored 98 required reading the source and guessing.
+
+        Every component is currently all-or-nothing — one keyword hit awards the
+        full weight — so a job matching one skill scores exactly as well as a job
+        matching fifteen. That is visible here rather than buried, which is the
+        point.
+        """
         try:
             from app.config import HEURISTIC_WEIGHTS
         except ImportError:
             HEURISTIC_WEIGHTS = {}
 
-        score = HEURISTIC_WEIGHTS.get("BASE_SCORE", 20)
-        t_lower = title.lower()
-        s_lower = snippet.lower()
+        components: Dict[str, int] = {}
+        t_lower = (title or "").lower()
+        s_lower = (snippet or "").lower()
+        full = f"{t_lower} {s_lower}"
 
-        # 1. Target title match
-        target_title = (profile.desired_job_title or "").lower()
-        target_words = [w for w in target_title.split() if len(w) >= 2]
-        if target_title:
-            if target_title in t_lower:
-                score += HEURISTIC_WEIGHTS.get("TITLE_MATCH", 15)
-            elif any(
-                re.search(r"(?:\b|\s)" + re.escape(tw) + r"(?:\b|\s)", t_lower)
-                for tw in target_words
-            ):
-                score += HEURISTIC_WEIGHTS.get("TITLE_MATCH", 15)
+        gov = gov if gov is not None else self._get_governance(profile.user_id)
+        tier1 = [k.lower() for k in gov.get("tier1_keywords", [])]
+        tier2 = [k.lower() for k in gov.get("tier2_keywords", [])]
+        target_role = (profile.desired_job_title or "").lower()
 
-        # 2. Seniority
-        senior_kw = ["director", "head", "lead", "senior", "manager", "vp",
-                     "chief", "principal", "expert", "chef", "leitung", "leiter"]
-        if any(w in t_lower for w in senior_kw):
-            score += HEURISTIC_WEIGHTS.get("SENIORITY_MATCH", 15)
+        components["base"] = HEURISTIC_WEIGHTS.get("BASE_SCORE", 20)
 
-        # 3. Location
-        target_loc = (profile.location or "").lower()
-        if target_loc:
-            parts = [p.strip() for p in target_loc.split(",")]
-            if parts[0] in t_lower or parts[0] in s_lower:
-                score += HEURISTIC_WEIGHTS.get("LOCATION_MATCH", 10)
-            elif parts[-1] in (t_lower + s_lower):
-                score += 5
+        # 1. Target title match, in three tiers.
+        #
+        #    A title carries two independent facts — discipline and seniority —
+        #    and a role match needs BOTH. Requiring the discipline is what
+        #    separates "IT Infrastructure Director" from "Creative Director":
+        #    the second has the seniority and none of the discipline, and used
+        #    to score 98 against an "IT Director" target on the strength of the
+        #    word "director" alone.
+        job_tokens = _title_tokens(t_lower)
+        want_seniority, want_discipline = split_target_title(target_role)
+        has_seniority = bool(job_tokens & want_seniority) or bool(
+            job_tokens & SENIORITY_TOKENS and want_seniority)
+        has_discipline = bool(job_tokens & want_discipline)
 
-        # 4. Industry / sector
-        if profile.industry and profile.industry.lower() in (t_lower + " " + s_lower):
-            score += HEURISTIC_WEIGHTS.get("INDUSTRY_MATCH", 5)
-        elif profile.sector and profile.sector.lower() in (t_lower + " " + s_lower):
-            score += HEURISTIC_WEIGHTS.get("INDUSTRY_MATCH", 5)
+        if self._kw_hit(t_lower, tier1):
+            # The target title, verbatim. Strongest possible evidence.
+            components["title_exact"] = HEURISTIC_WEIGHTS.get("TITLE_MATCH", 30)
+        elif has_discipline and has_seniority:
+            # Same discipline, same level, different wording. This is what a
+            # real posting looks like, and it fired on 1 job in 1,919 before
+            # the phrase requirement was removed.
+            components["title_role"] = HEURISTIC_WEIGHTS.get("TITLE_ROLE_MATCH", 24)
+        elif has_discipline:
+            # Right field, level unclear or different.
+            components["title_discipline"] = HEURISTIC_WEIGHTS.get(
+                "TITLE_PARTIAL_MATCH", 12)
 
-        # 5. Skills (word-boundary safe)
+        # 2. Seniority signal in the title + Action Verb Altitude calibration in the body.
+        #    Skipped when a role match already accounted for it, or the same
+        #    fact would be paid for twice — which is how a title carrying only
+        #    the word "director" accumulated both the seniority bonus and a
+        #    title bonus.
+        from app.services.job_refinement import compute_action_verb_altitude, segment_job_sections
+        verb_info = compute_action_verb_altitude(title or "", snippet or "")
+
+        if "title_role" not in components and "title_exact" not in components:
+            if job_tokens & SENIORITY_TOKENS:
+                components["seniority"] = HEURISTIC_WEIGHTS.get("SENIORITY_MATCH", 15)
+            elif want_seniority and verb_info.get("implied_level") == "Director":
+                # Title was ambiguous (e.g. "AI Transformation Lead" or "Enterprise Architect"),
+                # but body action verbs show strong L3/L4 executive governance altitude
+                components["seniority"] = int(HEURISTIC_WEIGHTS.get("SENIORITY_MATCH", 15) * 0.75)
+
+        # Guard against "Title-Inflated" execution-heavy roles when targeting L3/L4 leadership:
+        # If the user wants leadership (`want_seniority`) and the body has >=4 execution verbs
+        # (`configure, support, test, debug`) with 0 governance verbs, apply an altitude penalty.
+        if want_seniority and verb_info["execution_count"] >= 4 and verb_info["leadership_count"] == 0:
+            components["altitude_mismatch_penalty"] = -8
+
+        # 3. Location proximity.
+        #    Reads `desired_location` — where the user wants to WORK — falling
+        #    back to `location`, which is a home postal address. Scoring on the
+        #    home address matched nothing: the first comma-separated part of
+        #    "Arisdörferstrasse 7, 4414 Füllinsdorf" is a street name, so this
+        #    signal never fired for the one real profile in the database.
+        target_loc = ((profile.desired_location or "") or (profile.location or "")).lower()
+        parts = [p.strip() for p in target_loc.split(",") if p.strip()]
+        if parts:
+            if self._kw_hit(full, [parts[0]]):
+                components["location"] = HEURISTIC_WEIGHTS.get("LOCATION_MATCH", 10)
+            elif self._kw_hit(full, [parts[-1]]):
+                components["location_weak"] = 5
+
+        # 4. Domain / tier-2 competency overlap (Section-Weighted: Mission 2.5x, Core 1.8x, Nice-to-Have 0.7x)
+        sections = segment_job_sections(title or "", snippet or "")
+        max_domain_pts = HEURISTIC_WEIGHTS.get("INDUSTRY_MATCH", 15)
+        if self._kw_hit(sections["mission"], tier2):
+            components["domain"] = max_domain_pts
+        elif self._kw_hit(sections["core"], tier2):
+            components["domain"] = max(12, int(max_domain_pts * 0.85))
+        elif self._kw_hit(full, tier2):
+            components["domain"] = max(8, int(max_domain_pts * 0.55))
+
+        # 5. Skills overlap (graduated by matched skill count instead of binary 1-hit = max)
         user_skills = []
         if profile.user and profile.user.skills:
             for sk in profile.user.skills:
+                cat = (sk.get("category", "") if isinstance(sk, dict) else getattr(sk, "category", "")) or ""
+                if cat.lower() == "language":
+                    continue
                 name = sk.get("skill_name", "") if isinstance(sk, dict) else getattr(sk, "skill_name", "")
-                if name:
+                if name and len(name) > 2 and name.lower() not in user_skills:
                     user_skills.append(name.lower())
-        text_for_skills = f" {t_lower} {s_lower} "
-        if any(
-            len(sk) > 2 and re.search(r"(?:\b|\s)" + re.escape(sk) + r"(?:\b|\s)", text_for_skills)
-            for sk in user_skills
-        ):
-            score += HEURISTIC_WEIGHTS.get("SKILLS_MATCH", 15)
+        for t3 in gov.get("tier3_keywords", []):
+            if t3 and len(t3) > 2 and t3.lower() not in user_skills:
+                user_skills.append(t3.lower())
+        matched_skills = [sk for sk in user_skills if (sk in full and _get_kw_pattern(sk).search(full))]
+        if matched_skills:
+            max_skill_pts = HEURISTIC_WEIGHTS.get("SKILLS_MATCH", 20)
+            n_sk = len(matched_skills)
+            if n_sk == 1:
+                components["skills"] = max(8, int(max_skill_pts * 0.4))
+            elif n_sk == 2:
+                components["skills"] = max(13, int(max_skill_pts * 0.65))
+            elif n_sk in (3, 4):
+                components["skills"] = max(17, int(max_skill_pts * 0.85))
+            else:
+                components["skills"] = max_skill_pts
+            # 3-Tier Ontology Roll-up: matching >=2 Level-3 child skills proves parent Level-2 Domain Capability
+            if n_sk >= 2 and "domain" not in components:
+                components["domain"] = HEURISTIC_WEIGHTS.get("INDUSTRY_MATCH", 15)
 
-        # 6. Experience overlap
+        # 6. Experience-description overlap (graduated by shared vocabulary density)
+        overlap_count = 0
         if profile.user and profile.user.experiences:
-            exp_words = set()
-            for exp in profile.user.experiences:
-                desc = exp.get("description", "") if isinstance(exp, dict) else getattr(exp, "description", "")
-                if desc:
-                    exp_words.update(w for w in desc.lower().split() if len(w) > 5)
+            exp_words = getattr(profile, "_cached_exp_words", None)
+            if exp_words is None:
+                exp_words = set()
+                for exp in profile.user.experiences:
+                    desc = exp.get("description", "") if isinstance(exp, dict) else getattr(exp, "description", "")
+                    if desc:
+                        exp_words.update(w for w in desc.lower().split() if len(w) > 5)
+                try:
+                    setattr(profile, "_cached_exp_words", exp_words)
+                except Exception:
+                    pass
             snippet_words = {w for w in s_lower.split() if len(w) > 5}
-            if len(exp_words & snippet_words) >= 2:
-                score += HEURISTIC_WEIGHTS.get("DESCRIPTION_MATCH", 20)
+            overlap = exp_words & snippet_words
+            overlap_count = len(overlap)
+            if overlap_count >= 2:
+                max_desc_pts = HEURISTIC_WEIGHTS.get("DESCRIPTION_MATCH", 25)
+                if overlap_count <= 3:
+                    components["description"] = max(10, int(max_desc_pts * 0.45))
+                elif overlap_count <= 6:
+                    components["description"] = max(18, int(max_desc_pts * 0.72))
+                else:
+                    components["description"] = max_desc_pts
 
-        # 7. Penalise junk
-        if any(w in t_lower for w in ("cookie", "privacy", "headquarters",
-                                       "about us", "our story", "leadership")):
-            score -= 60
+        # 7. Penalise residual page-furniture titles
+        if self._kw_hit(t_lower, [
+            "cookie", "privacy", "headquarters", "about us", "our story",
+        ]):
+            components["page_furniture_penalty"] = -60
 
-        return max(5, min(score, 98))
+        raw = sum(components.values())
 
-    def _detect_job_metadata(self, title: str, snippet: str) -> Dict[str, str]:
-        text = f"{title} {snippet}".lower()
+        # A job whose TITLE shows no relevance to the target discipline cannot
+        # rank alongside one that does, however much generic overlap it shows.
+        #
+        # Measured before this rule: "HR manager", "Junior communications
+        # manager" and "Strategy consultant" all scored 98 against an "IT
+        # Director" target, tying with genuine IT leadership roles. None had any
+        # title relevance. The arithmetic made it inevitable — base (25) plus
+        # location, skills and description (15+20+25) reaches exactly 100, so the
+        # title, the single most important signal, was not NECESSARY to max out.
+        #
+        # The corroborating signals are SCALED rather than capped. A flat ceiling
+        # was tried first and collapsed 1,150 jobs onto exactly 55, destroying
+        # every distinction between them; scaling keeps their relative order
+        # while bounding the group below genuine title matches.
+        #
+        # Arithmetic: with a title match the ceiling is 98; without one the
+        # maximum is base + 0.5 x (15+15+20+25+15) = 70. The two bands cannot
+        # cross, and ordering inside each is preserved.
+        # Three bands, graduated by how confident the TITLE makes us that this
+        # is the right role. Corroborating signals are weighted by that
+        # confidence rather than counted at face value.
+        #
+        #   exact / role match   full weight        ceiling 98
+        #   discipline only      three quarters     ceiling ~85
+        #   no title relevance   half               ceiling 70
+        #
+        # The middle band exists because "Intern - Technology Consulting" scored
+        # 97: it matched the discipline, landed in the unscaled band, and then
+        # collected every corroborating point. Right field is not the same as
+        # right role.
+        base_points = components.get("base", 0)
+        strong_title = ("title_exact" in components or "title_role" in components)
+        weak_title = "title_discipline" in components
+        title_matched = strong_title or weak_title
 
-        level = "Mid-Senior Level"
-        if any(w in text for w in ["intern", "praktik", "student", "trainee",
-                                    "graduate", "entry", "junior"]):
-            level = "Associate"
-        elif any(w in text for w in ["executive", "chief", "c-level", "president",
-                                      "ceo", "cto", "cfo", "coo"]):
+        if strong_title:
+            factor = 1.0
+        elif weak_title:
+            factor = HEURISTIC_WEIGHTS.get("DISCIPLINE_ONLY_FACTOR", 0.75)
+        else:
+            factor = HEURISTIC_WEIGHTS.get("NO_DISCIPLINE_FACTOR", 0.5)
+
+        scaled = factor < 1.0
+        if scaled:
+            discretionary = raw - base_points
+            raw = base_points + int(discretionary * factor)
+
+        score = max(5, min(raw, 98))
+
+        return {
+            "score": score,
+            "raw": raw,
+            "components": components,
+            "matched_skills": matched_skills,
+            "description_overlap_count": overlap_count,
+            "title_matched": title_matched,
+            "corroboration_scaled": scaled,
+            # `raw` above 98 means the cap absorbed real differences: two jobs
+            # scoring 130 and 98 both present as 98, so the ranking cannot
+            # separate them.
+            "capped": raw > 98,
+            "floored": raw < 5,
+        }
+
+    # ── Stage 2: eligibility ───────────────────────────────────────────────
+
+    def _get_governance(self, user_id: int) -> Dict[str, Any]:
+        """Load governance rules for a user, falling back to safe defaults."""
+        try:
+            from app.services.profile_governance import ProfileGovernanceService
+            return ProfileGovernanceService.get_user_governance(self.db, user_id)
+        except Exception as e:
+            logger.warning(f"Governance lookup failed for user {user_id}: {e}")
+            return {
+                "exclusion_keywords": ["helpdesk", "technician", "junior", "intern"],
+                "tier1_keywords": ["IT Director", "Head of IT"],
+                "tier2_keywords": ["Digital Transformation", "IT Management"],
+            }
+
+    def _evaluate_eligibility(
+        self, title: str, snippet: str, profile: UserProfile,
+        gov: Optional[Dict[str, Any]] = None,
+    ) -> Tuple[bool, Optional[str]]:
+        """
+        Stage 2 — hard yes/no gate. Returns (is_eligible, reason_if_rejected).
+
+        Rejects ONLY on positive evidence of a mismatch. Absence of evidence
+        is never grounds for rejection: the previous implementation demanded
+        an English IT keyword somewhere in title+description and scored 0
+        otherwise, which silently eliminated German-language titles such as
+        "Leiter Informatik" and every posting whose description we failed to
+        capture — which is most of them.
+        """
+        t_lower = (title or "").lower()
+        gov = gov if gov is not None else self._get_governance(profile.user_id)
+
+        target_role = (profile.desired_job_title or "").lower()
+        target_ind = (profile.industry or "").lower()
+
+        is_it_candidate = self._kw_hit(f"{target_role} {target_ind}", [
+            "it", "tech", "technology", "software", "digital", "data", "ai",
+            "cloud", "information", "cyber", "sap",
+        ])
+
+        # 1. Positively identified as an unrelated professional domain
+        if is_it_candidate and self._kw_hit(t_lower, UNRELATED_DOMAINS):
+            return False, "Unrelated professional domain"
+
+        # 2. Hands-on worker-class role while targeting leadership
+        is_management = self._kw_hit(target_role, [
+            "director", "head", "manager", "vp", "lead", "chief", "cio", "cto",
+        ])
+        if is_management:
+            for ex in gov.get("exclusion_keywords", []):
+                if self._kw_hit(t_lower, [ex]):
+                    return False, f"Hands-on role excluded for leadership target: {ex}"
+
+        return True, None
+
+    @staticmethod
+    def _scoring_text(job) -> str:
+        """
+        The posting text that scoring and eligibility should read.
+
+        Prefers `description_clean`, which is the posting with site furniture
+        removed. 17.7% of the raw catalogue is cookie banners, navigation and
+        "similar jobs" sidebars — and it is not inert: the sidebar was donating
+        another job's Pensum and contract type, and the same sidebar had three
+        unrelated postings sharing one salary figure. Matching on it means
+        matching against the website.
+
+        Falls back to the raw description, because cleaning needs corpus
+        statistics and so cannot run on a posting captured moments ago.
+        """
+        return getattr(job, "description_clean", None) or job.description or ""
+
+    @staticmethod
+    def _kw_hit(text: str, keywords: List[str]) -> bool:
+        """
+        Whole-token keyword match.
+
+        Substring matching (`"cto" in text`) silently matched "cto" inside
+        "director" and "intern" inside "international", which corrupted the
+        seniority of most rows. Lookarounds rather than \\b so terms with
+        leading/trailing punctuation ("sr.", "c-level") still anchor correctly.
+        """
+        for kw in keywords:
+            k = kw.strip().lower()
+            if not k:
+                continue
+            if _get_kw_pattern(k).search(text):
+                return True
+        return False
+
+    def _detect_job_metadata(self, title: str, snippet: str) -> Dict[str, Optional[str]]:
+        """
+        Infer job attributes from the posting text.
+
+        Returns None for any attribute with no supporting evidence. This used
+        to default to Permanent / Hybrid / Mid-Senior Level, which meant ~99%
+        of rows carried invented values (791/800 were "Hybrid") that the UI
+        then filtered on as though they were facts. "Unknown" must stay
+        distinguishable from "known to be X".
+
+        Seniority is read from the TITLE ONLY. A description routinely says
+        "reports to the CTO", "master's graduate welcome" or "international
+        team" — none of which describe the seniority of the role being
+        advertised. Work mode and contract type are genuinely stated in the
+        body, so those read title + description.
+        """
+        title_l = (title or "").lower()
+        full_l = f"{title or ''} {snippet or ''}".lower()
+
+        # --- Experience level (title only) ---
+        # Order matters: Executive outranks Director ("Managing Director"),
+        # and Associate outranks Mid-Senior ("Junior Project Lead").
+        level: Optional[str] = None
+        if self._kw_hit(title_l, [
+            "executive", "chief", "c-level", "president", "ceo", "cto", "cfo",
+            "coo", "cio", "ciso", "chro", "geschäftsführer", "vorstand",
+            "managing director",
+        ]):
             level = "Executive"
-        elif any(w in text for w in ["director", "head of", "principal", "vp", "lead"]):
+        elif self._kw_hit(title_l, [
+            "director", "direktor", "head", "vp", "vice president",
+            "bereichsleiter", "abteilungsleiter", "leiter", "leitung",
+        ]):
             level = "Director"
+        elif self._kw_hit(title_l, [
+            "intern", "internship", "praktikum", "praktikant", "trainee",
+            "junior", "entry level", "entry-level", "apprentice", "lehrling",
+            "working student", "werkstudent", "graduate program",
+        ]):
+            level = "Associate"
+        elif self._kw_hit(title_l, [
+            "senior", "sr", "sr.", "principal", "lead", "expert", "erfahren",
+            "experienced",
+        ]):
+            level = "Mid-Senior Level"
 
-        mode = "Hybrid"
-        if any(w in text for w in ["remote", "home office", "work from home",
-                                    "telework", "anywhere"]):
+        # --- Work mode (title + description) ---
+        mode: Optional[str] = None
+        if self._kw_hit(full_l, [
+            "remote", "100% remote", "fully remote", "home office",
+            "work from home", "telework", "work from anywhere",
+        ]):
             mode = "Remote"
-        elif any(w in text for w in ["on-site", "in-office", "non-remote",
-                                      "presence required"]):
+        elif self._kw_hit(full_l, ["hybrid", "hybride", "hybrides arbeiten"]):
+            mode = "Hybrid"
+        elif self._kw_hit(full_l, [
+            "on-site", "on site", "onsite", "in-office", "vor ort",
+            "non-remote", "presence required",
+        ]):
             mode = "On-site"
 
-        j_type = "Permanent"
-        if any(w in text for w in ["contract", "freelance", "interim",
-                                    "fixed-term", "cdd", "befristet"]):
+        # --- Job type (title + description) ---
+        # Bare "contract" is deliberately absent: permanent postings routinely
+        # say "employment contract" / "permanent contract", which flipped real
+        # permanent roles to Contract and hid them behind the Perm filter.
+        j_type: Optional[str] = None
+        if self._kw_hit(full_l, [
+            "freelance", "interim", "contractor", "contracting", "fixed-term",
+            "fixed term", "temporary contract", "contract role",
+            "contract position", "befristet", "temporär", "cdd",
+        ]):
             j_type = "Contract"
+        elif self._kw_hit(full_l, [
+            "permanent", "unbefristet", "festanstellung", "dauerstelle", "cdi",
+        ]):
+            j_type = "Permanent"
 
         return {"experience_level": level, "work_mode": mode, "job_type": j_type}
 
@@ -573,7 +1424,10 @@ class JobFinderAgent:
         # Clear international signals
         intl = ["hyderabad", "bangalore", "bengaluru", "mumbai", "pune",
                 "shanghai", "beijing", "tokyo", "hong kong", "singapore",
-                "new york", "san francisco", "los angeles"]
+                "new york", "san francisco", "los angeles", "milwaukee",
+                "chicago", "boston", "seattle", "austin", "atlanta",
+                "dallas", "houston", "denver", "virginia", "mclean",
+                "united states", "usa", "u.s.", "us_experienced_careers"]
         if any(b in text for b in intl) and country not in ("India", "Singapore", "USA"):
             return "International"
 
