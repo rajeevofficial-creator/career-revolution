@@ -6040,16 +6040,20 @@ async function loadAutoApplyAccounts() {
                     </thead>
                     <tbody>
                         ${accounts.map(a => {
-                            const nLow = (a.notes || '').toLowerCase();
-                            const uLow = ((a.platform_url || '') + ' ' + (a.platform_name || '')).toLowerCase();
-                            let modeBadge = '<span class="badge bg-info text-dark"><i class="fas fa-user-check me-1"></i>Assisted (Human Review)</span>';
-                            if (nLow.includes('[account_locked]') || nLow.includes('[email_already_exists]') || nLow.includes('[login_failed]') || nLow.includes('rejected login')) {
-                                modeBadge = '<span class="badge bg-danger"><i class="fas fa-lock me-1"></i>Login / Password Needed</span>';
-                            } else if (nLow.includes('auto_apply:full') || nLow.includes('fully automated') || uLow.includes('greenhouse') || uLow.includes('lever') || uLow.includes('smartrecruiters') || uLow.includes('linkedin')) {
-                                modeBadge = '<span class="badge bg-success"><i class="fas fa-robot me-1"></i>Full Auto-Apply</span>';
-                            } else if (nLow.includes('auto_apply:blocked') || nLow.includes('captcha')) {
-                                modeBadge = '<span class="badge bg-warning text-dark"><i class="fas fa-hand-paper me-1"></i>Manual / CAPTCHA</span>';
-                            }
+                            // The mode is derived server-side from evidence (sign-in events,
+                            // submitted applications, employer e-mails) — never guessed from notes.
+                            const MODE_STYLE = {
+                                full_auto:        ['bg-success', 'fa-robot'],
+                                auto_unconfirmed: ['bg-primary', 'fa-paper-plane'],
+                                login_problem:    ['bg-danger', 'fa-lock'],
+                                captcha:          ['bg-warning text-dark', 'fa-hand-paper'],
+                                stopped:          ['bg-warning text-dark', 'fa-pause-circle'],
+                                not_proven:       ['bg-secondary', 'fa-question-circle'],
+                            };
+                            const [mCls, mIcon] = MODE_STYLE[a.mode] || MODE_STYLE.not_proven;
+                            const esc = s => String(s || '').replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+                            const modeBadge = `<span class="badge ${mCls}" title="${esc(a.mode_evidence)}"><i class="fas ${mIcon} me-1"></i>${esc(a.mode_label || 'Not yet proven')}</span>`
+                                + (a.mode_evidence ? `<div class="text-muted" style="font-size:0.68rem; line-height:1.2; max-width:220px;">${esc(a.mode_evidence)}</div>` : '');
                             const cleanNote = (a.notes || '')
                                 .replace(/^auto_apply:[a-z]+\s*\|\s*/i, '')
                                 .replace(/^\[[a-z0-9_]+\]\s*/i, '');

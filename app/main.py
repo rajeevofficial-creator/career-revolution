@@ -5419,7 +5419,19 @@ async def get_auto_apply_accounts(
     accounts = db.query(AutoApplyAccount).filter(
         AutoApplyAccount.user_id == current_user.id
     ).order_by(AutoApplyAccount.created_at.desc()).all()
-    return accounts
+    from app.services.portal_account_mode import modes_for_user
+    try:
+        modes = modes_for_user(db, current_user.id, accounts)
+    except Exception as e:  # a diagnostic must not break the list (§0.8)
+        logger.warning(f"Account modes not derived: {e}")
+        modes = {}
+    out = []
+    for a in accounts:
+        r = AutoApplyAccountResponse.model_validate(a).model_dump()
+        m = modes.get(a.id) or {}
+        r.update(mode=m.get("mode"), mode_label=m.get("label"), mode_evidence=m.get("evidence"))
+        out.append(r)
+    return out
 
 
 @app.post("/auto-apply/accounts", response_model=AutoApplyAccountResponse)

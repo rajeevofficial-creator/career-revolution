@@ -498,6 +498,12 @@ class AutoApplyAccountResponse(AutoApplyAccountCreate):
     id: int
     user_id: int
     created_at: Optional[datetime] = None
+    ats_platform: Optional[str] = None
+    ats_tenant: Optional[str] = None
+    # Derived from evidence by app/services/portal_account_mode.py — never from notes.
+    mode: Optional[str] = None
+    mode_label: Optional[str] = None
+    mode_evidence: Optional[str] = None
 
     class Config:
         from_attributes = True
