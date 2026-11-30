@@ -444,3 +444,103 @@ def targets_for_question(label: str, app_data: Dict) -> Optional[List[str]]:
         first = re.split(r"[(,]", str(langs[0]))[0].strip() if langs else None
         return [first] if first else None
     return None
+
+
+# ── Residence-permit category questions ───────────────────────────────────────
+# "Work permit: [No permit | Swiss citizen | B EU/EFTA | C EU/EFTA | B | C | ...]"
+# asks WHICH permit, and in Switzerland the EU/EFTA variant is a different legal
+# status from the third-country one. ETH (2026-11-30): the model picked
+# "C EU/EFTA" for an Indian national holding a C permit — a false declaration.
+# The category comes from the profile's work authorisation, the EU/EFTA
+# qualifier from the profile's nationality; both are data (§0.1).
+
+#: EU + EFTA member states, lower-case canonical English names.
+EU_EFTA_COUNTRIES = {
+    "austria", "belgium", "bulgaria", "croatia", "cyprus", "czech republic", "czechia", "denmark",
+    "estonia", "finland", "france", "germany", "greece", "hungary", "ireland", "italy", "latvia",
+    "lithuania", "luxembourg", "malta", "netherlands", "poland", "portugal", "romania", "slovakia",
+    "slovenia", "spain", "sweden",
+    "iceland", "liechtenstein", "norway", "switzerland",
+}
+#: Nationality adjectives a profile may hold instead of a country name.
+_EU_EFTA_ADJECTIVES = {
+    "austrian", "belgian", "bulgarian", "croatian", "cypriot", "czech", "danish", "estonian", "finnish",
+    "french", "german", "greek", "hungarian", "irish", "italian", "latvian", "lithuanian", "luxembourgish",
+    "maltese", "dutch", "polish", "portuguese", "romanian", "slovak", "slovenian", "spanish", "swedish",
+    "icelandic", "liechtensteiner", "norwegian", "swiss",
+}
+
+_PERMIT_QUESTION_WORDS = ["work permit", "residence permit", "permit type", "type of permit", "permit",
+                          "arbeitsbewilligung", "aufenthaltsbewilligung", "bewilligung", "ausweis",
+                          "aufenthaltsstatus", "residence status", "permis de travail", "permis de séjour", "permis"]
+#: Yes/no permit questions are answered by targets_for_question, not here.
+_PERMIT_YES_NO_WORDS = ["need", "require", "requires", "sponsor", "sponsorship", "benötigen", "benötigt", "besoin"]
+
+_PERMIT_LETTER_RE = re.compile(
+    r"(?i)(?:\b(?:permit|ausweis|bewilligung|permis)\s*[-:]?\s*([BCGLFNS]i?)\b)|(?:\b([BCGLFNS]i?)\s*[- ]?\s*(?:permit|ausweis|bewilligung)\b)")
+
+
+def is_permit_type_question(label: str) -> bool:
+    return bool(label) and _kw(label, _PERMIT_QUESTION_WORDS) and not _kw(label, _PERMIT_YES_NO_WORDS)
+
+
+def permit_status(work_auth: Optional[str]) -> Optional[str]:
+    """'C' / 'B' / 'Ci' ... from the profile's work authorisation, 'citizen' for
+    a Swiss citizen, None when the profile does not say (never a guess)."""
+    s = str(work_auth or "").strip()
+    if not s:
+        return None
+    if _kw(s, ["swiss citizen", "schweizer", "ch citizen", "swiss national"]):
+        return "citizen"
+    m = _PERMIT_LETTER_RE.search(s)
+    if m:
+        letter = (m.group(1) or m.group(2))
+        return letter[0].upper() + letter[1:].lower()
+    bare = _norm(re.split(r"[(,]", s)[0])
+    if re.fullmatch(r"[bcglfns]i?", bare):
+        return bare[0].upper() + bare[1:]
+    if _kw(s, ["niederlassungsbewilligung"]):
+        return "C"
+    if _kw(s, ["aufenthaltsbewilligung"]):
+        return "B"
+    return None
+
+
+def is_eu_efta_national(nationality: Optional[str]) -> Optional[bool]:
+    """True/False from the profile's nationality; None when it is not stated."""
+    n = _norm(re.split(r"[(,]", str(nationality or ""))[0])
+    if not n:
+        return None
+    return n in EU_EFTA_COUNTRIES or n in _EU_EFTA_ADJECTIVES
+
+
+def choose_permit_option(app_data: Dict, options: Sequence[str]) -> Optional[int]:
+    """Index of the permit option that states the candidate's status, or None.
+
+    An option matches when its permit letter equals the profile's AND its
+    EU/EFTA qualifier agrees with the profile's nationality. Exactly one match
+    or nothing — an empty required field is the correct failure (§0.13)."""
+    status = permit_status(app_data.get("work_authorization") or app_data.get("work_auth"))
+    if not status:
+        return None
+    if status == "citizen":
+        hits = [i for i, o in enumerate(options) if not is_placeholder(o)
+                and _kw(o, ["swiss citizen", "schweizer", "swiss", "citoyen suisse", "suisse"])]
+        return hits[0] if len(hits) == 1 else None
+    eu = is_eu_efta_national(app_data.get("nationality"))
+    hits = []
+    for i, o in enumerate(options):
+        if is_placeholder(o):
+            continue
+        toks = _tokens(o)
+        toks_wo = [t for t in toks if t not in ("permit", "ausweis", "bewilligung", "permis")]
+        if not toks_wo or toks_wo[0] != status.lower():
+            continue
+        qualified = _kw(o, ["eu", "efta", "eu/efta", "eu efta"])
+        if qualified and eu is not True:
+            continue   # an EU/EFTA status for a non-EU (or unstated) national is a false claim
+        if not qualified and eu is not False and any(_kw(x, ["eu", "efta"]) and _tokens(x)[:1] == [status.lower()]
+                                                for x in options):
+            continue   # the form distinguishes, and the candidate is EU/EFTA (or unstated)
+        hits.append(i)
+    return hits[0] if len(hits) == 1 else None

@@ -66,7 +66,8 @@ def _action_from_user_answer(answer: Optional[str]) -> Optional[Dict[str, Any]]:
     return None
 
 
-from app.services.portal_answers import targets_for_question, choose_option, targets_from_options
+from app.services.portal_answers import (targets_for_question, choose_option, targets_from_options,
+                                        is_permit_type_question, choose_permit_option)
 from agents.apply_engine.form_filler import pick_from_visible_listbox, _pick_from_locator
 
 
@@ -201,14 +202,21 @@ async def answer_profile_questions(page, app_data, log) -> int:
     except Exception:
         selects = []
     for sel in selects or []:
-        if sel.get("current") and not is_placeholder(sel["current"]):
-            continue  # already answered — never overwrite a chosen value here
-        targets = targets_for_question(sel.get("question", ""), app_data)
-        if not targets:
-            continue
-        idx = choose_option(targets, sel.get("options") or [])
-        if idx is None:
-            continue
+        if is_permit_type_question(sel.get("question", "")):
+            # A permit already chosen may be wrong (ETH: 'C EU/EFTA' for a
+            # non-EU national); the profile decides, so correct it.
+            idx = choose_permit_option(app_data, sel.get("options") or [])
+            if idx is None or (sel.get("current") or "") == (sel.get("options") or [""])[idx]:
+                continue
+        else:
+            if sel.get("current") and not is_placeholder(sel["current"]):
+                continue  # already answered — never overwrite a chosen value here
+            targets = targets_for_question(sel.get("question", ""), app_data)
+            if not targets:
+                continue
+            idx = choose_option(targets, sel.get("options") or [])
+            if idx is None:
+                continue
         try:
             await page.evaluate(
                 "([k, i]) => { const s = document.querySelector(`select[data-cr-select=\"${k}\"]`); if (s) { s.selectedIndex = i; s.dispatchEvent(new Event('input', {bubbles: true})); s.dispatchEvent(new Event('change', {bubbles: true})); } }",
@@ -617,6 +625,39 @@ class ApplyOrchestrator(BaseAgent):
             reset_loop_state()
         except Exception:
             pass
+        # A portal that rejects a save often shows only "something went wrong"
+        # (ETH/Softfactors, 2026-11-30). The failing request is the evidence:
+        # record XHR/fetch responses >= 400 so the log names what was refused.
+        self._net_failures = []
+        self._net_failures_logged = 0
+
+        async def _on_response(resp):
+            try:
+                if resp.status < 400 or resp.request.resource_type not in ("xhr", "fetch"):
+                    return
+                if len(self._net_failures) >= 20:
+                    return
+                body = ""
+                try:
+                    body = (await resp.text())[:240]
+                except Exception:
+                    pass
+                path = resp.url.split("?")[0][-120:]
+                try:
+                    hdrs = await resp.request.all_headers()
+                    empty = [k for k, v in hdrs.items() if not str(v).strip()]
+                    if empty:
+                        body = f"[empty request header(s): {', '.join(empty)}] " + body
+                except Exception:
+                    pass
+                self._net_failures.append(f"{resp.request.method} {path} -> {resp.status} {body}".replace(chr(10), ' '))
+            except Exception:
+                pass
+        try:
+            page.on("response", _on_response)
+        except Exception:
+            pass
+
         prev_state: Optional[PageState] = None
         same_state_count = 0
         calls_at_last_progress = self._llm_calls_so_far()
@@ -2230,6 +2271,16 @@ class ApplyOrchestrator(BaseAgent):
             )
             if err_texts:
                 log.append(f"Form validation message(s): {' | '.join(err_texts)}")
+        except Exception:
+            pass
+        try:
+            fails = getattr(self, "_net_failures", [])
+            new = fails[getattr(self, "_net_failures_logged", 0):]
+            if new:
+                await _human_delay(300, 600)
+                new = fails[self._net_failures_logged:]
+                self._net_failures_logged = len(fails)
+                log.append("Portal rejected request(s): " + " | ".join(new[:4]))
         except Exception:
             pass
 

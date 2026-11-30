@@ -28,8 +28,8 @@ from agents.core.base_agent import BaseAgent
 from agents.core.llm_bridge import LLMTier
 from agents.apply_engine.page_analyst import PageAnalysis
 from app.services.portal_answers import (
-    choose_option, history_field_kind, history_value_supported, is_personal_question,
-    targets_for_question, to_iso_date,
+    choose_option, choose_permit_option, history_field_kind, history_value_supported, is_personal_question,
+    is_permit_type_question, targets_for_question, to_iso_date,
 )
 
 
@@ -49,6 +49,68 @@ _QUESTION_LABEL_JS = """el => {
     q += ' ' + (el.name || '') + ' ' + (el.getAttribute('placeholder') || '');
     return [q.slice(0, 400), own.slice(0, 120)];
 }"""
+
+
+#: The visible widget standing in for a hidden native select/checkbox/radio
+#: (Semantic UI '.ui.dropdown' / '.ui.checkbox', custom-control...). Mirrors
+#: visibleProxy in base_agent._DOM_EXTRACT_JS.
+_PROXY_JS = """el => {
+    if (!(el.tagName === 'SELECT' || (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')))) return false;
+    const w = el.closest('.ui.dropdown, .ui.checkbox, .ui.radio, .custom-control, .custom-select, .checkbox, .radio') || el.parentElement;
+    if (!w) return false;
+    const r = w.getBoundingClientRect();
+    if (!(r.width > 0 && r.height > 0)) return false;
+    w.setAttribute('data-cr-proxy', '1');
+    return true;
+}"""
+
+
+async def _commit_proxied_select(page, element, idx: int) -> bool:
+    """Choose option `idx` of a hidden native <select> through its visible widget,
+    the way a user would; fall back to setting it directly. True only when the
+    native select — what the form validates and submits — holds that option."""
+    opt_value = await element.evaluate("(el, i) => el.options[i].value", idx)
+    try:
+        wrapper = page.locator('[data-cr-proxy="1"]').filter(has=page.locator(f'select[data-cr-id="{await element.get_attribute("data-cr-id")}"]')).first
+        if await wrapper.count():
+            await wrapper.scroll_into_view_if_needed(timeout=2000)
+            await wrapper.click(timeout=2500)
+            await _human_delay(250, 450)
+            item = wrapper.locator(f'.menu .item[data-value="{opt_value}"]').first
+            if await item.count() and await item.is_visible():
+                await item.click(timeout=2500)
+                await _human_delay(200, 400)
+    except Exception:
+        pass
+    if await element.evaluate("(el, i) => el.selectedIndex === i", idx):
+        return True
+    await element.evaluate(
+        "(el, i) => { el.selectedIndex = i; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); }",
+        idx)
+    return bool(await element.evaluate("(el, i) => el.selectedIndex === i", idx))
+
+
+async def _set_proxied_check(page, element, want: bool) -> bool:
+    """Tick/untick a hidden checkbox/radio by clicking its visible label or
+    widget (at the left edge, so a link inside the label is not followed);
+    fall back to a direct click. True only when the native state is `want`."""
+    if await element.is_checked() == want:
+        return True
+    try:
+        target = await element.evaluate_handle(
+            "el => (el.nextElementSibling && el.nextElementSibling.tagName === 'LABEL') ? el.nextElementSibling"
+            " : (el.id && document.querySelector(`label[for=\"${CSS.escape(el.id)}\"]`)) || el.closest('[data-cr-proxy]') || el.parentElement")
+        t_el = target.as_element()
+        if t_el:
+            await t_el.scroll_into_view_if_needed(timeout=2000)
+            await t_el.click(position={"x": 4, "y": 6}, timeout=2500)
+            await _human_delay(200, 400)
+    except Exception:
+        pass
+    if await element.is_checked() == want:
+        return True
+    await element.evaluate("el => el.click()")
+    return (await element.is_checked()) == want
 
 
 async def _pick_from_locator(loc, targets, limit: int = 80) -> Optional[str]:
@@ -349,8 +411,13 @@ class FormFiller(BaseAgent):
 
         try:
             visible = await element.is_visible()
+            proxied = False
             if not visible:
-                return False
+                # A native control hidden behind a styled widget is still the
+                # field the form validates (Brack/umantis: Semantic UI).
+                proxied = bool(await element.evaluate(_PROXY_JS))
+                if not proxied or action not in ("SELECT", "CHECK", "UNCHECK"):
+                    return False
 
             # Bot traps are never filled (Workday's 'beecatcher'): a value there
             # silently marks the session as a bot.
@@ -370,6 +437,20 @@ class FormFiller(BaseAgent):
                 q_label, own_label = await element.evaluate(_QUESTION_LABEL_JS)
             except Exception:
                 q_label, own_label = "", ""
+            # Permit category: the profile's permit + nationality decide, in code.
+            if action == "SELECT" and is_permit_type_question(q_label):
+                opt_texts_p = await element.evaluate("el => el.options ? Array.from(el.options).map(o => (o.text || '').trim()) : null")
+                if opt_texts_p:
+                    p_idx = choose_permit_option(user_profile, opt_texts_p)
+                    if p_idx is None:
+                        log.append(f"  [{el_id}] refused model answer '{str(value)[:30]}' for the permit question — the profile's permit/nationality does not select exactly one option")
+                        return False
+                    await element.evaluate(
+                        "(el, i) => { el.selectedIndex = i; el.dispatchEvent(new Event('input', {bubbles: true})); el.dispatchEvent(new Event('change', {bubbles: true})); }",
+                        p_idx)
+                    log.append(f"  [{el_id}] selected permit '{opt_texts_p[p_idx]}' (from profile: permit + nationality)")
+                    return True
+
             if is_personal_question(q_label):
                 prof_targets = targets_for_question(q_label, user_profile)
                 if not prof_targets:
@@ -387,6 +468,25 @@ class FormFiller(BaseAgent):
                     not history_value_supported(hist_kind, str(value), user_profile.get("work_history")):
                 log.append(f"  [{el_id}] refused '{str(value)[:40]}' for work-history {hist_kind} — not in the profile's work history ({q_label.strip()[:50]})")
                 return False
+
+            if proxied:
+                if action in ("CHECK", "UNCHECK"):
+                    ok = await _set_proxied_check(page, element, action == "CHECK")
+                    log.append(f"  [{el_id}] {'checked' if action == 'CHECK' else 'unchecked'} via its widget{'' if ok else ' — NOT confirmed'} ({reason})")
+                    return ok
+                val_str = str(value or "").strip()
+                if not val_str:
+                    return False
+                opts = await element.evaluate("el => Array.from(el.options).map(o => [(o.value || ''), (o.text || '').trim()])")
+                idx = next((i for i, (v, _t) in enumerate(opts) if v and v == val_str), None)
+                if idx is None:
+                    idx = choose_option([val_str], [t for _v, t in opts])
+                if idx is None:
+                    log.append(f"  [{el_id}] no option matches '{val_str[:40]}' — left unselected ({reason})")
+                    return False
+                ok = await _commit_proxied_select(page, element, idx)
+                log.append(f"  [{el_id}] selected '{opts[idx][1][:50]}' via its widget{'' if ok else ' — NOT confirmed'} ({reason})")
+                return ok
 
             if action == "TYPE":
                 if not value:

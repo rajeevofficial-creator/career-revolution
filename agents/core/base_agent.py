@@ -71,8 +71,41 @@ _DOM_EXTRACT_JS = """
             const ffLbl = ff.querySelector('label');
             if (ffLbl) return ffLbl.textContent.trim();
         }
-        // 5. Placeholder / name
+        // 5. A label sitting right after a (styled) checkbox/radio: <input class="hidden"><label>..</label>
+        const sib = el.nextElementSibling;
+        if (sib && sib.tagName === 'LABEL' && !sib.getAttribute('for')) return sib.textContent.replace(/\\s+/g, ' ').trim();
+        // 6. The question in a preceding row/block (umantis/prospective: the label is
+        //    in the previous <tr>; many forms put it in a sibling block above).
+        const q = precedingQuestion(el);
+        if (q) return q;
+        // 7. Placeholder / name
         return el.placeholder || el.name || '';
+    };
+
+    const precedingQuestion = (el) => {
+        let node = el;
+        for (let depth = 0; depth < 7 && node && node !== document.body; depth++, node = node.parentElement) {
+            let sib = node.previousElementSibling;
+            for (let k = 0; k < 2 && sib; k++, sib = sib.previousElementSibling) {
+                if (sib.querySelector('input:not([type="hidden"]), select, textarea')) return '';
+                const l = sib.matches('label, legend, h3, h4, h5, h6, .titlelabel') ? sib
+                        : sib.querySelector('label, legend, .titlelabel, h3, h4, h5, h6');
+                const t = l ? (l.textContent || '').replace(/\\s+/g, ' ').trim() : '';
+                if (t) return t.slice(0, 240);
+            }
+        }
+        return '';
+    };
+
+    // A native select/checkbox/radio hidden behind a styled widget (Semantic UI
+    // '.ui.dropdown' / '.ui.checkbox', custom-control...) is still the field the
+    // form validates. It is kept when its widget is visible.
+    const visibleProxy = (el) => {
+        if (!(el.tagName === 'SELECT' || (el.tagName === 'INPUT' && (el.type === 'checkbox' || el.type === 'radio')))) return null;
+        const w = el.closest('.ui.dropdown, .ui.checkbox, .ui.radio, .custom-control, .custom-select, .checkbox, .radio') || el.parentElement;
+        if (!w) return null;
+        const r = w.getBoundingClientRect();
+        return (r.width > 0 && r.height > 0) ? w : null;
     };
 
     const fields = [];
@@ -89,7 +122,8 @@ _DOM_EXTRACT_JS = """
         if (ignoreDaids.has(daid) || daid.startsWith('navigationItem-')) return;
         const rect = el.getBoundingClientRect();
         const isFile = el.tagName === 'INPUT' && el.type === 'file';
-        if (!isFile && (rect.width === 0 || rect.height === 0)) return;
+        const proxied = !isFile && (rect.width === 0 || rect.height === 0) && Boolean(visibleProxy(el));
+        if (!isFile && !proxied && (rect.width === 0 || rect.height === 0)) return;
         // Include elements across the entire document regardless of current scroll position
         if (!isFile && (rect.top < -4500 || rect.top > 4500)) return;
 
@@ -116,6 +150,12 @@ _DOM_EXTRACT_JS = """
             value:       rawVal.trim().slice(0, 80),
             required:    el.required || el.getAttribute('aria-required') === 'true',
             text:        (el.innerText || el.textContent || '').trim().slice(0, 80),
+            proxied:     proxied,
+            // The model must choose FROM the options; without them it invents
+            // text no option matches (Brack screening questions, 2026-11-30).
+            options:     el.tagName === 'SELECT'
+                           ? Array.from(el.options).map(o => (o.text || '').trim()).filter(Boolean).slice(0, 15).map(t => t.slice(0, 70))
+                           : undefined,
         });
     });
     return JSON.stringify(fields);
@@ -256,10 +296,11 @@ class BaseAgent:
             raw_v = f.get("value") or ""
             val = f"  current_value=\"{raw_v}\"" if raw_v else ""
             lbl_or_txt = f.get("label") or f.get("text") or f.get("placeholder") or f.get("name") or ""
-            txt_hint = f"  text=\"{f.get('text')}\"" if (f.get("text") and f.get("text") != lbl_or_txt) else ""
+            txt_hint = "" if f.get("options") else (f"  text=\"{f.get('text')}\"" if (f.get("text") and f.get("text") != lbl_or_txt) else "")
+            opts = f"  options=[{' | '.join(f['options'])}]" if f.get("options") else ""
             lines.append(
                 f"[{f['id']}] {f['tag']}/{f['type']}  \"{lbl_or_txt}\""
-                f"{txt_hint}  placeholder=\"{f['placeholder']}\"{req}{val}"
+                f"{txt_hint}  placeholder=\"{f['placeholder']}\"{req}{val}{opts}"
             )
         return "\n".join(lines) if lines else "(no interactive elements found)"
 

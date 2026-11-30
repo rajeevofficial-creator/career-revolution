@@ -6,7 +6,8 @@ import imaplib
 import email
 import logging
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+import email.utils
 from typing import Optional, List
 
 logger = logging.getLogger(__name__)
@@ -111,8 +112,12 @@ class EmailVerificationService:
             if status != "OK":
                 return False
 
-            # Check last 5 emails (most likely to be the one)
-            msg_ids = messages[0].split()[-5:]
+            # Check the most recent emails; only those that arrived inside the
+            # window count — an older mail from the same employer is not proof
+            # that THIS submission went through.
+            msg_ids = messages[0].split()[-15:]
+            not_before = datetime.now(timezone.utc) - timedelta(minutes=window_minutes)
+            core = self.company_core(company_name) or (company_name or "").lower()
             for msg_id in reversed(msg_ids):
                 status, data = mail.fetch(msg_id, "(RFC822)")
                 if status != "OK":
@@ -121,6 +126,14 @@ class EmailVerificationService:
                 raw_email = data[0][1]
                 msg = email.message_from_bytes(raw_email)
                 
+                try:
+                    sent = email.utils.parsedate_to_datetime(msg.get("date", ""))
+                    if sent.tzinfo is None:
+                        sent = sent.replace(tzinfo=timezone.utc)
+                    if sent < not_before:
+                        continue
+                except Exception:
+                    continue
                 subject = str(msg.get("subject", "")).lower()
                 from_addr = str(msg.get("from", "")).lower()
                 body = ""
@@ -135,7 +148,9 @@ class EmailVerificationService:
 
                 # Check if email is from the company and mentions application
                 keywords = ["application", "received", "thank you", "received your interest", "bewerbung"]
-                company_match = company_name.lower() in from_addr or company_name.lower() in subject or company_name.lower() in body
+                squash = lambda t: re.sub(r"[^a-z0-9]", "", t)
+                company_match = bool(core) and (core in from_addr or core in subject or core in body
+                                                or squash(core) in squash(from_addr))
                 keyword_match = any(k in subject or k in body for k in keywords)
                 
                 if company_match and keyword_match:
