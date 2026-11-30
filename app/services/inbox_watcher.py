@@ -159,6 +159,16 @@ def _classify_email(subject: str, from_addr: str, body: str) -> Optional[str]:
     if any(ig in f for ig in ignore_senders):
         return None
 
+    # 0. A subject that says the application was received decides it, unless
+    #    the subject itself asks for action. Swiss Re's "Thank you for your
+    #    application" was filed as action_required because its body mentioned a
+    #    possible assessment.
+    if any(k in s for k in ("thank you for your application", "thank you for applying", "application received",
+                            "we have received your application", "vielen dank für ihre bewerbung",
+                            "eingangsbestätigung", "merci pour votre candidature", "confirmation of receipt"))             and not any(k in s for k in ("incomplete", "complete your", "action required", "didn't submit",
+                                         "didn’t submit", "unvollständig", "abschliessen")):
+        return "submission_confirmed"
+
     # 1. Incomplete application / action required reminder
     if any(k in combined for k in (
         "complete and submit your job application",

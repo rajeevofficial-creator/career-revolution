@@ -221,6 +221,13 @@ async def answer_profile_questions(page, app_data, log) -> int:
     answered += await answer_radio_groups(page, app_data, log)
     answered += await answer_button_radios(page, app_data, log)
     answered += await _answer_salary_inputs(page, app_data, log)
+    # Repeating sections (work history) reconciled to the stored records.
+    try:
+        from agents.apply_engine.repeating_groups import reconcile_work_history
+        res = await reconcile_work_history(page, app_data, log)
+        answered += int(res.get("filled") or 0)
+    except Exception as e_rg:
+        log.append(f"Work-history reconcile note: {e_rg}")
     return answered
 
 

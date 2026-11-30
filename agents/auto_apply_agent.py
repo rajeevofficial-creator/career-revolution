@@ -1650,6 +1650,22 @@ async def _capture_intervention_evidence(page, app_data: dict, user_email: str) 
         await page.screenshot(path=path, full_page=True)
         evidence["screenshot_path"] = path
         logger.info(f"Captured intervention screenshot: {path}")
+        # The form's structure, for building handlers against real markup
+        # without anyone signing in by hand. Scripts and styles removed, password
+        # values blanked; private like the screenshot — no route serves it.
+        try:
+            snap = await page.evaluate("""() => {
+                const c = document.documentElement.cloneNode(true);
+                c.querySelectorAll('script, style, noscript, svg, link').forEach(e => e.remove());
+                c.querySelectorAll('input[type=password]').forEach(e => e.setAttribute('value', ''));
+                return '<!-- ' + location.href + ' -->' + c.outerHTML;
+            }""")
+            snap_path = path.replace(".png", "_form.html")
+            with open(snap_path, "w", encoding="utf-8") as fh:
+                fh.write(snap)
+            evidence["form_snapshot_path"] = snap_path
+        except Exception as e_snap:
+            logger.warning(f"Could not save form snapshot: {e_snap}")
     except Exception as e:
         logger.warning(f"Could not capture intervention screenshot: {e}")
 

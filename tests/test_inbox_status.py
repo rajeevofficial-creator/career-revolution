@@ -74,3 +74,11 @@ def test_status_from_mail_carries_sender_and_date():
     src = pathlib.Path("app/services/inbox_watcher.py").read_text(encoding="utf-8")
     assert 'evidence = f"{subject} — from {from_addr[:60]} on {date_str[:31]}"' in src
     assert 'f"Rejected by email: {evidence}"' in src
+
+
+def test_a_confirmation_subject_is_not_downgraded_by_body_words():
+    """Swiss Re, 2026-11-30: 'Thank you for your application' was filed as
+    action_required because the body mentioned a possible assessment."""
+    body = "We have received your application. Selected candidates may be invited to an online assessment."
+    assert _classify_email("Thank you for your application", "Swiss Re MyHR System <donotreply_careers@swissreservices.com>", body) == "submission_confirmed"
+    assert _classify_email("Complete and Submit Your Job Application", "talent@ey.com", "you didn't submit it") == "action_required"
