@@ -4026,6 +4026,17 @@ async def prepare_application_materials(
     # Cheap (one HTTP GET, tiers 0-4) and it stops the user spending an LLM
     # call and their own time tailoring a CV for a closed posting.
     liveness_warning = _check_job_liveness_jit(db, application)
+    # A posting that is definitively closed gets no tailoring: preparing it
+    # spent model calls and a browser probe on a dead job (EY #23 / #33,
+    # 2026-11-30). A pasted description is the user's explicit override.
+    if liveness_warning and not pasted_desc:
+        from app.services.application_status import mark_job_closed
+        mark_job_closed(application, f"Posting closed before preparing: {liveness_warning.get('reason')}. Nothing was generated or submitted.")
+        db.commit()
+        raise HTTPException(
+            status_code=409,
+            detail=f"This job is no longer open ({liveness_warning.get('reason')}). Nothing was generated; it is marked Job closed.",
+        )
 
     agent = JobPreparationAgent(db)
     result = await agent.prepare_application(
@@ -4191,10 +4202,15 @@ async def apply_to_job_automated(
         )
 
     # Guard: prevent duplicate applications to the same job once already applied
-    if application.status in ("applied", "interviewing", "offered"):
+    if application.status in ("applied", "interviewing", "offered", "rejected"):
         raise HTTPException(
             status_code=409,
             detail=f"You have already applied to this role (current status: {application.status.upper()}). Duplicate auto-apply blocked."
+        )
+    if application.status == "closed":
+        raise HTTPException(
+            status_code=409,
+            detail="This job closed before an application was submitted; there is nothing to apply to.",
         )
 
     # Validation: Ensure materials are prepared
@@ -4892,7 +4908,7 @@ async def run_linkedin_audit(
     current_headline = (
         (profile.desired_job_title if profile and profile.desired_job_title else "")
         or master_ctx.get("target_title")
-        or "Technology & Digital Transformation Leader"
+        or ""
     )
     summary_text = (profile.summary if profile and profile.summary else "") or master_ctx.get("summary") or ""
     competency_matrix = master_ctx.get("competency_matrix") or []
@@ -4965,8 +4981,10 @@ async def run_linkedin_audit(
 
     # Build Suggested 3-Tier Headline (Executive Title + Top 3 Canonical Pillars/Capabilities)
     top_l2_labels = [c["label"].split("(")[0].strip() for c in (covered_top[:3] or top_market_caps[:3])]
-    base_role = current_headline.split("|")[0].split("•")[0].strip() or "Head of IT & Digital Transformation"
-    suggested_headline = f"{base_role} | {' • '.join(top_l2_labels)} | Enterprise AI, Cloud & IT Governance"
+    # From this user's own target title and covered capabilities only; the
+    # fallback and the fixed tail were one user's positioning.
+    base_role = current_headline.split("|")[0].split("•")[0].strip()
+    suggested_headline = " | ".join(x for x in (base_role, " • ".join(top_l2_labels)) if x)
 
     # Build Gaps & Actionable Recommendations
     gaps = []

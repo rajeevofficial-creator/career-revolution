@@ -124,36 +124,10 @@ def build_master_context(db: Session, user_id: int) -> Dict[str, Any]:
         except Exception:
             competency_matrix = []
 
-    if not competency_matrix:
-        competency_matrix = [
-            {
-                "pillar": "Executive IT Leadership & Governance",
-                "items": [
-                    "Target Operating Model (TOM)",
-                    "IT Financial Governance (Capex/Opex/TCO)",
-                    "Enterprise Risk & Compliance (ISO 27001, NIS2, DORA, GDPR, FINMA)",
-                    "C-Suite & Board Advisory",
-                ],
-            },
-            {
-                "pillar": "Enterprise Platforms & Operations",
-                "items": [
-                    "ServiceNow (ITSM/ITOM/ITBM/CSM)",
-                    "SAP S/4HANA & Oracle ERP Rollouts",
-                    "Global Service Delivery (ITIL)",
-                    "M&A / Post-Merger IT Integration",
-                ],
-            },
-            {
-                "pillar": "Emerging Tech & AI Architecture",
-                "items": [
-                    "Autonomous Multi-Agent Systems",
-                    "LangGraph, RAG, LLMOps & FinOps",
-                    "M365 Copilot Rollout",
-                    "Zero-Trust Architecture",
-                ],
-            },
-        ]
+    # §0.9: no fallback matrix. One existed — this user's own pillars, ISO 27001,
+    # NIS2, DORA, FINMA — and because this function also feeds the grounding
+    # corpus, any profile without a matrix was handed those claims AND had them
+    # approved by the claim check. An empty matrix is the truth.
 
     return {
         "name": user.full_name if user else "",

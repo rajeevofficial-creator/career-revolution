@@ -31,6 +31,18 @@ def _upload_root() -> str:
     from app.config import settings
     return settings.upload_base_path or "uploads"
 
+def _profile_titles(profile, user_master) -> list:
+    """The candidate's own headline / desired titles: a letter that names one of
+    these as the position applied for has named the wrong job."""
+    raw = [getattr(profile, "desired_job_title", None) if profile else None,
+           getattr(profile, "headline", None) if profile else None,
+           (user_master or {}).get("tagline") if isinstance(user_master, dict) else None]
+    out = [t for t in raw if t]
+    for t in list(out):
+        out.extend(x.strip() for x in re.split(r"[|•,;]", t) if x.strip())
+    return out
+
+
 class JobPreparationAgent:
     """Agent for preparing job application materials."""
     
@@ -172,69 +184,30 @@ class JobPreparationAgent:
         return clean_ranked[:18]
 
     @staticmethod
-    def _select_persona_directive(
-        job_title: str,
-        company: str,
-        job_description: str,
-        structured_intel: Optional[Dict[str, Any]] = None,
-    ) -> str:
+    def _lead_directive(job_title: str, top_requirements: Optional[List[Any]] = None) -> str:
         """
-        Determine which executive persona should lead based on the target role/company.
+        What the CV summary and first bullets must lead with: THIS posting's own
+        top requirements, answered from the candidate's data.
+
+        Replaced a three-way persona switch (regulated IT operations /
+        commercial dealmaker / AI architect) — one user's three career angles,
+        chosen by keyword counts. Every posting was forced into one of them, so a
+        "Head of Engineering Market Insights" role counted "data" and was
+        written up as an AI/IT transformation, and a graduate tax role was given
+        an executive persona. The posting decides the lead, not a persona list.
         """
-        si = structured_intel or {}
-        blob = " ".join([
-            job_title or "",
-            company or "",
-            job_description or "",
-            str(si.get("company_profile") or ""),
-            " ".join(str(x) for x in (si.get("company_challenges_and_strategic_focus") or [])),
-        ]).lower()
-
-        regulated_hits = sum(1 for kw in (
-            "pharma", "biotech", "life sciences", "gxp", "fda", "ema", "clinical",
-            "medical", "hospital", "healthcare", "bank", "banking", "finma", "financial",
-            "insurance", "wealth", "audit", "compliance", "regulatory", "governance",
-            "erp", "sap", "s/4hana", "infrastructure", "operations", "service delivery",
-            "itil", "security", "ciso",
-        ) if kw in blob)
-
-        commercial_hits = sum(1 for kw in (
-            "consulting", "advisory", "partner", "practice", "client", "revenue",
-            "p&l", "commercial", "pre-sales", "presales", "sales", "business development",
-            "m&a", "merger", "carve-out", "synergies", "outsourcing", "vendor",
-        ) if kw in blob)
-
-        ai_digital_hits = sum(1 for kw in (
-            "ai", "artificial intelligence", "genai", "llm", "agentic", "rag",
-            "machine learning", "data", "analytics", "digital transformation",
-            "innovation", "cloud native", "platform engineering",
-        ) if kw in blob)
-
-        if regulated_hits >= commercial_hits and regulated_hits >= ai_digital_hits and regulated_hits > 0:
+        reqs = [str(r).strip() for r in (top_requirements or []) if str(r).strip()][:5]
+        if reqs:
+            joined = "; ".join(reqs)
             return (
-                "PRIMARY PERSONA LEAD — REGULATED ENTERPRISE & TECHNICAL GOVERNANCE AUTHORITY (70% weight): "
-                "Lead the summary and first bullets with enterprise-scale IT Operations, ERP/SAP & Cloud "
-                "modernization, global service delivery, regulatory/governance rigor, and post-merger "
-                "integration scale (supported by commercial/cost-saving outcomes as the secondary 30% angle)."
-            )
-        if commercial_hits >= ai_digital_hits and commercial_hits > 0:
-            return (
-                "PRIMARY PERSONA LEAD — COMMERCIAL, ADVISORY & DEALMAKER EXECUTIVE (70% weight): "
-                "Lead the summary and first bullets with P&L ownership, commercial deal origination, "
-                "multi-million CHF post-merger synergies, strategic vendor/contract negotiations, and "
-                "board-level advisory (supported by AI & Enterprise Architecture authority as the secondary 30% angle)."
-            )
-        if ai_digital_hits > 0:
-            return (
-                "PRIMARY PERSONA LEAD — AI, DATA & DIGITAL TRANSFORMATION ARCHITECT (70% weight): "
-                "Lead the summary and first bullets with modern AI/GenAI stack leadership (Multi-Agent Systems, "
-                "RAG, Cloud/Data platforms) and enterprise digital transformation (supported by commercial "
-                "ROI and governance delivery as the secondary 30% angle)."
+                "Lead the summary and the first bullets under each role with the candidate's experience that "
+                f"answers what \"{job_title}\" asks for most: {joined}. Use only experience recorded in "
+                "USER MASTER DATA; where the data has no evidence for a requirement, leave it out rather than "
+                "reframing unrelated experience to fit it."
             )
         return (
-            "BALANCED DUAL EXECUTIVE PERSONA (50/50 weight): Blend Commercial & Dealmaker outcomes "
-            "(post-merger synergies, cost optimization, vendor governance) with Technical & AI/ERP "
-            "Domain Authority."
+            "Lead with the candidate's experience from USER MASTER DATA that is most relevant to the "
+            f"responsibilities in the JOB DESCRIPTION for \"{job_title}\"."
         )
 
     def _generate_markdown_cv(self, context: Dict[str, Any]) -> str:
@@ -378,7 +351,7 @@ class JobPreparationAgent:
     async def _refine_content(self, master_context: Dict[str, Any], current_tailored_data: Dict[str, Any], feedback: str) -> Dict[str, Any]:
         """Phase 4: Refinement loop based on Critic feedback."""
         prompt = f"""
-        Act as an Executive Writer. Refine the tailored CV/CL content based on the following recruiter feedback.
+        Act as an expert CV writer. Refine the tailored CV/CL content based on the following recruiter feedback.
         
         FEEDBACK:
         {feedback}
@@ -613,8 +586,8 @@ class JobPreparationAgent:
 
         # --- PHASE 2: WRITE ---
         prompt = f"""
-        Act as an Executive Resume Director & C-Level Career Strategist.
-        Your goal is to produce an exceptionally high-impact, ATS-optimized executive CV (strictly 2.5 to 3 pages) and Cover Letter (strictly 1 page, max 280 words) for {user.full_name}.
+        Act as an expert CV writer and career strategist.
+        Produce an ATS-optimized CV (at most 3 pages; shorter when the target is not a leadership role) and Cover Letter (strictly 1 page, max 280 words) for {user.full_name}, written at the level of the TARGET POSITION as calibrated below — not at the candidate's own headline level.
         
         TARGET POSITION: {job_title} at {company}
         CALIBRATED SENIORITY TIER: {json.dumps(ontology_ranking.get('seniority_calibration'), indent=2)}
@@ -632,27 +605,28 @@ class JobPreparationAgent:
         {json.dumps(master_context['user'], indent=2)}
         
         NEGATIVE CONSTRAINTS (STRICT):
-        - NO FLOWERY FLUFF: Maintain a authoritative, executive, professional tone. NEVER use clichés like 'passionate professional', 'visionary leader', 'proven track record', 'dynamic expert', or 'results-oriented team player'.
+        - NO FLOWERY FLUFF: Maintain a professional tone matched to the seniority of the TARGET POSITION. NEVER use clichés like 'passionate professional', 'visionary leader', 'proven track record', 'dynamic expert', or 'results-oriented team player'.
         - ZERO HALLUCINATION: Do NOT invent companies, titles, degrees, or metrics NOT present in USER MASTER DATA.
-        - NO DUPLICATE SIGN-OFF: In the `cover_letter` text, DO NOT include a final sign-off line (like 'Sincerely,' or 'Best regards, Rajeev Sharma') because the document template automatically renders the sign-off block.
-        - STRICT PAGE BUDGET: Keep `tailored_experiences` focused on the top 4-5 key executive roles (3-4 concise metric-driven bullets each) so the CV renders cleanly in 2.5 to 3 pages.
+        - NO DUPLICATE SIGN-OFF: In the `cover_letter` text, DO NOT include a final sign-off line (like 'Sincerely,' or 'Best regards' followed by a name) because the document template automatically renders the sign-off block.
+        - STRICT PAGE BUDGET: Keep `tailored_experiences` focused on the 4-5 roles most relevant to THIS posting (3-4 concise bullets each).
+        - LEVEL FIT: If the candidate is more senior than the TARGET POSITION, present the experience that fits the role's scope; never inflate the target role, and never understate or invent facts.
         
-        DUAL EXECUTIVE PERSONA & DETERMINISTIC RE-RANKING GUIDELINES:
-        1. **Commercial & Dealmaker Persona**: Frame experience to emphasize commercial origination, strategic advisory, multi-million CHF post-merger synergies (e.g. CHF 120M), cost savings (e.g. CHF 70M), contract negotiations, and client growth.
-        2. **Technical & Domain Authority Persona**: Seamlessly bridge modern cutting-edge AI Stack leadership (Multi-Agent Systems, RAG, LangGraph, LLMOps) with enterprise platform & domain governance (SAP/ERP modernization, Cloud, ITIL, only citing specific regulatory frameworks if present in USER MASTER DATA).
-        3. **Dynamic Role Weighting**: {self._select_persona_directive(job_title, company, job_description, structured_intel)}
+        ALIGNMENT GUIDELINES:
+        1. **Relevance over repetition**: Choose the achievements from USER MASTER DATA that answer THIS posting's ranked capabilities. Do not default to the same headline achievements for every employer, and never state the same achievement twice.
+        2. **Domain framing**: Describe the employer only from the JOB DESCRIPTION and COMPANY PROFILE above. Never transplant another industry's vocabulary (e.g. banking terms for a retailer) unless the posting uses it.
+        3. **Dynamic Role Weighting**: {self._lead_directive(job_title, battle_plan.get('top_skills'))}
         4. **Proof-Point Bubbling & Chronology**: Keep roles in chronological order, and ensure the top 2-3 bullets under each role directly address the highest-weighted capabilities (`C1`, `C2`, `C3`) using the pre-ranked proof points from USER MASTER DATA.
         5. **Exact Terminology Synchronization**: Where a capability in `EXACT TERMINOLOGY SYNCHRONIZATION MAP` or `TARGET VOCABULARY & TECH STACK` is supported by USER MASTER DATA, synchronize the phrasing (e.g. if the JD uses 'Target Operating Model (TOM)', use that exact term).
         
         REQUIREMENTS:
-        1. **tagline**: High-impact executive tagline (e.g. "Senior Executive Director | Enterprise Data & AI Transformation Lead").
-        2. **expertise_summary**: A compelling 3-4 sentence executive summary highlighting key strengths ({battle_plan.get('top_skills', [])}), DACH market expertise, and commercial deal origination capabilities.
-        3. **tailored_experiences**: Top 4-5 key executive experiences with 3-4 bullet points each. Format: 'role', 'company', 'dates' (year only, e.g. "2023 - Present"), and 'bullets'. Each bullet must begin with a strong action verb and include quantifiable metrics.
-        4. **tailored_strengths**: List of 8-10 core executive competencies aligned with {job_title}.
+        1. **tagline**: A one-line professional tagline built only from USER MASTER DATA and aimed at "{job_title}" (it must not claim the target title as a role the candidate holds).
+        2. **expertise_summary**: A compelling 3-4 sentence summary of the candidate's strengths for THIS role ({battle_plan.get('top_skills', [])}), drawn only from USER MASTER DATA.
+        3. **tailored_experiences**: Top 4-5 key experiences with 3-4 bullet points each. Format: 'role', 'company', 'dates' (year only, e.g. "2023 - Present"), and 'bullets'. Each bullet begins with a strong action verb; include a figure ONLY where USER MASTER DATA states that figure, never an estimate or an invented one.
+        4. **tailored_strengths**: List of 8-10 core competencies from USER MASTER DATA, ordered by relevance to {job_title}.
         5. **cover_letter**: A powerful 1-page cover letter (STRICT MAX 280 WORDS):
-           - Opening: Address '{salutation}'. Articulate candidate's strategic mandate for {company}'s expansion ({battle_plan.get('company_challenges', [])[:2]}).
-           - Body (Achievements): Include 3 high-impact markdown bullet points with quantifiable metrics from USER DATA (e.g., - Delivered CHF 120M in post-merger synergies by...).
-           - Closing: High-confidence value proposition and clear call-to-action for an executive interview. (DO NOT include 'Sincerely' or name sign-off line at the bottom).
+           - Opening: Address '{salutation}'. If the letter names the position, it names it EXACTLY as "{job_title}", never the candidate's own headline or desired title. Connect the candidate to {company}'s needs ({battle_plan.get('company_challenges', [])[:2]}).
+           - Body (Achievements): 3 distinct markdown bullet points, each a different achievement from USER MASTER DATA chosen for this posting; use figures only as USER MASTER DATA states them.
+           - Closing: High-confidence value proposition and clear call-to-action for an interview. (DO NOT include 'Sincerely' or name sign-off line at the bottom).
         
         Return JSON object with keys: 'tagline', 'expertise_summary', 'tailored_experiences', 'tailored_strengths', 'cover_letter'.
         """
@@ -704,6 +678,11 @@ class JobPreparationAgent:
                     temp_md_cv, cl_text, grounding_terms,
                     employer_terms_from_job(job_description, company, job_title),
                 )
+                # Naming a different job, or repeating an achievement, is
+                # falsifiable and blocks like an ungrounded credential.
+                from app.services.claim_grounding import check_letter_consistency
+                grounding.findings.extend(
+                    check_letter_consistency(cl_text, job_title, _profile_titles(profile, user_master)))
 
                 audit = await self._audit_content(
                     job_description,
@@ -814,11 +793,14 @@ class JobPreparationAgent:
             elif raw_auth:
                 formatted_work_auth = f"{raw_auth} (Full Work Authorization)"
             else:
-                formatted_work_auth = "Swiss C-Permit (Full Work Authorization)"
+                # §0.13: a personal fact the profile does not hold is left blank,
+                # never defaulted. These defaults were one user's own data and
+                # would have been printed on every other user's CV.
+                formatted_work_auth = ""
 
-            formatted_marital = (profile.marital_status or "Married").strip().capitalize() if profile else "Married"
-            formatted_nationality = (profile.nationality or "India").strip() if profile else "India"
-            formatted_dob = (profile.dob or "16.12.1976").strip() if profile else "16.12.1976"
+            formatted_marital = (profile.marital_status or "").strip().capitalize() if profile else ""
+            formatted_nationality = (profile.nationality or "").strip() if profile else ""
+            formatted_dob = (profile.dob or "").strip() if profile else ""
 
             # Explicit language ordering priority: English -> German -> Hindi -> Others
             lang_order = {"english": 0, "german": 1, "hindi": 2}
@@ -886,10 +868,10 @@ class JobPreparationAgent:
                         "institution": edu.institution
                     } for edu in education
                 ],
-                "location": (profile.location or "Arisdörferstrasse 7, 4414 Füllinsdorf, Switzerland") if profile else "Switzerland",
-                "phone": (profile.phone or "+41 79 928 86 70") if profile else "+41 79 928 86 70",
+                "location": (profile.location or "") if profile else "",
+                "phone": (profile.phone or "") if profile else "",
                 "email": user.email,
-                "linkedin_url": (profile.linkedin_url or "https://www.linkedin.com/in/rajeevsharma7/") if profile else "https://www.linkedin.com/in/rajeevsharma7/",
+                "linkedin_url": (profile.linkedin_url or "") if profile else "",
                 "profile_picture_url": self._get_image_data_uri(profile.profile_picture_url) if profile else None,
                 "dob": formatted_dob,
                 "nationality": formatted_nationality,

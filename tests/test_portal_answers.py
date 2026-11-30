@@ -392,3 +392,55 @@ async def test_list_shaped_model_output_does_not_crash_the_run():
     class _P: url = "https://x"
     res = await f.fill_step(_P(), _A(), {}, [], skip_navigation=True)
     assert res["filled"] == 0
+
+
+# ── Portal probe progress (2026-11-30 loop banner) ───────────────────────────
+
+def _states(*names):
+    from agents.apply_engine.page_analyst import PageState
+    return [PageState(n) for n in names]
+
+
+def test_the_probe_stops_a_portal_that_oscillates_through_an_overlay():
+    """job-room #33: login, login, overlay, login, login — never twice in a row
+    at the moment of the overlay, so the old guard let the 6th identical prompt
+    reach the budget's loop detector. It must stop before 6 calls."""
+    from agents.auto_apply_agent import probe_progress_verdict
+    history, stopped_at = [], None
+    for i, st in enumerate(_states("login", "login", "overlay", "login", "login", "unknown"), 1):
+        if probe_progress_verdict(history, st, [{"label": "Email"}]):
+            stopped_at = i
+            break
+    assert stopped_at is not None and stopped_at <= 4, stopped_at
+
+
+def test_login_and_register_count_as_one_bucket():
+    from agents.auto_apply_agent import probe_progress_verdict
+    history = []
+    verdicts = [probe_progress_verdict(history, st, []) for st in _states("login", "register", "login")]
+    assert verdicts[-1], verdicts
+
+
+def test_a_progressing_portal_is_not_stopped():
+    from agents.auto_apply_agent import probe_progress_verdict
+    history = []
+    for st in _states("job_description", "login", "email_verify", "form_step"):
+        assert probe_progress_verdict(history, st, []) is None
+
+
+def test_a_missing_page_is_recognised():
+    """LinkedIn #23 'Page Not Found' cost three model calls."""
+    from agents.auto_apply_agent import looks_like_missing_page
+    assert looks_like_missing_page("", "Page Not Found")
+    assert looks_like_missing_page("Diese Stelle ist nicht mehr verfügbar", "")
+    assert not looks_like_missing_page("Apply now for Senior Engineer", "Job Description")
+
+
+def test_every_page_state_has_a_probe_branch():
+    """§0.7 rule 2: a state without a branch silently re-sends the same prompt."""
+    import pathlib
+    from agents.apply_engine.page_analyst import PageState
+    src = pathlib.Path(__file__).parent.parent.joinpath("agents", "auto_apply_agent.py").read_text(encoding="utf-8")
+    probe = src[src.index("async def probe_and_prepare_portal"):]
+    for st in PageState:
+        assert f"PageState.{st.name}" in probe, f"probe has no branch for {st.name}"

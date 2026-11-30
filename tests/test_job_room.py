@@ -246,7 +246,8 @@ async def test_a_withdrawn_ad_starts_no_browser_and_leaves_the_matches(
     assert res["status"] == "closed"
     db.refresh(jr_application)
     db.refresh(job_opportunity)
-    assert jr_application.status == "draft"
+    assert jr_application.status == "closed", (
+        "a withdrawn ad went back to draft, so Run Auto offered a dead job again")
     assert "CANCELLED" in jr_application.intervention_message
     assert job_opportunity.is_live is False, "the dead job stays in My Matches"
 
@@ -294,3 +295,25 @@ async def test_a_job_room_link_without_an_ad_id_is_refused_clearly(db, test_user
     res = await agent_mod.AutoApplyAgent(db).run_automation(row.id)
     assert browser == []
     assert res["status"] == "intervention"
+
+
+async def test_the_prepare_time_probe_resolves_the_target_before_any_browser(
+    db, jr_application, job_opportunity, monkeypatch
+):
+    """The Prepare-time portal probe skipped target resolution and drove a
+    CANCELLED job-room listing's own login page in a browser until the LLM loop
+    guard refused the sixth identical prompt (EY #33, 2026-11-30)."""
+    import agents.auto_apply_agent as agent_mod
+    import playwright.async_api as pa
+
+    def _no_browser(*a, **k):
+        raise AssertionError("a browser was started for a withdrawn posting")
+
+    monkeypatch.setattr(pa, "async_playwright", _no_browser)
+    monkeypatch.setattr(job_room, "fetch_ad", _fake_fetch(
+        parse_ad(AD_ID, _payload(status="CANCELLED", form_url="https://a.ch/x"))))
+    res = await agent_mod.AutoApplyAgent(db).probe_and_prepare_portal(jr_application.id)
+
+    assert res["status"] == "closed"
+    db.refresh(jr_application)
+    assert jr_application.status == "closed"

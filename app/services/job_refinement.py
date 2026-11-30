@@ -450,6 +450,79 @@ def compute_action_verb_altitude(title: str, body: str) -> Dict[str, Any]:
     }
 
 
+# ── Title seniority: one rule, read by calibration, scoring and eligibility ──
+#
+# Ordered levels, from the TITLE only (§5 invariant 5). Before this, entry-level
+# words were checked last and "graduate", "absolvent" and "berufseinsteiger" were
+# not recognised at all: EY "Tax Consultant (Graduate)" calibrated as Mid-Senior
+# and was prepared — and submitted — with an executive CV for a Director-level
+# candidate. Scoring and eligibility had their own, different token sets, and
+# treated "manager" or "lead" as the same level as "director".
+#
+# It produces the SAME standard vocabulary as everything else — LinkedIn's
+# experience levels, mapped to the L1–L4 tiers by LEVEL_TO_TIER — so there is one
+# seniority scale in the system, not a second one beside it. Rules are checked
+# in the order listed; the first that matches decides.
+_TITLE_LEVEL_RULES: List[Tuple[str, "re.Pattern"]] = [
+    ("Executive", re.compile(r"(?<![a-z])(chief|cio|cto|cdo|ciso|coo|ceo|cfo|chro|vp|vice[\s-]+president|svp|evp|"
+                             r"managing\s+director|geschäftsführer\w*|vorstand\w*|directeur\s+général)(?![a-z])", re.I)),
+    ("Director", re.compile(r"(?<![a-z])(director|direktor\w*|directeur|direttore|head(?:\s+of)?|global\s+head|"
+                            r"bereichsleiter\w*|abteilungsleiter\w*|leiter\w*|leitung|responsable)(?![a-z])", re.I)),
+    # Entry words outrank manager/senior: "Junior Project Manager" is junior.
+    ("Associate", re.compile(r"(?<![a-z])(junior|jr\.?|intern|internship|trainee|graduate|graduates|apprentice\w*|"
+                             r"working\s+student|werkstudent\w*|praktik\w*|absolvent\w*|berufseinsteiger\w*|"
+                             r"lehrling|lehrstelle|stagiaire|entry[\s-]+level|einsteiger\w*)(?![a-z])", re.I)),
+    ("Mid-Senior Level", re.compile(r"(?<![a-z])(manager\w*|principal|lead|leader|teamleiter\w*|architect|partner|"
+                                    r"senior|sr\.?)(?![a-z])", re.I)),
+    # LinkedIn's own "Associate" level — after Mid-Senior, so "Senior Associate"
+    # stays Mid-Senior, as it did before this rule was consolidated.
+    ("Associate", re.compile(r"(?<![a-z])associate(?![a-z])", re.I)),
+]
+
+
+def title_seniority_level(title: Optional[str]) -> Optional[str]:
+    """The experience level the TITLE states, in the standard vocabulary
+    (Associate / Mid-Senior Level / Director / Executive). None when the title
+    states no level — never a guess (§5 invariant 2)."""
+    t = (title or "").lower()
+    if not t:
+        return None
+    # An assistant TO an executive is not one: "Executive Assistant to CFO",
+    # "Assistant CFO", "Direktionsassistent/in des Geschäftsführers" all read as
+    # L4 on the word they name. Measured on the catalogue, 2026-11-30.
+    supports_a_leader = _ASSISTANT_ROLE.search(t) is not None
+    # A deputy to an executive is a director-level role, not the executive.
+    deputy = _DEPUTY_ROLE.search(t) is not None
+    for level, pat in _TITLE_LEVEL_RULES:
+        if supports_a_leader and level in ("Executive", "Director"):
+            continue
+        if deputy and level == "Executive":
+            if pat.search(t):
+                return "Director"
+            continue
+        if pat.search(t):
+            return level
+    return None
+
+
+_DEPUTY_ROLE = re.compile(
+    r"(?<![a-z])(deputy|stellvertret\w*|stv\.?|adjoint\w*|vice[\s-]+(?!president))(?![a-z])", re.I)
+
+_ASSISTANT_ROLE = re.compile(
+    r"(?<![a-z])(assistant|assistent\w*|assistenz\w*|direktionsassist\w*|sekretär\w*|secretary|"
+    r"secrétaire|office\s+manager|pa\s+to)(?![a-z])", re.I)
+
+
+#: Tier ordinal -> level, the inverse of LEVEL_TO_TIER (L1..L4 -> 1..4).
+TIER_TO_LEVEL: Dict[int, str] = {int(tier[1:]): level for level, tier in LEVEL_TO_TIER.items()}
+
+
+def title_seniority_rank(title: Optional[str]) -> Optional[int]:
+    """The title's standard tier as an ordinal: 1 (L1) .. 4 (L4), or None."""
+    level = title_seniority_level(title)
+    return int(LEVEL_TO_TIER[level][1:]) if level else None
+
+
 def calibrate_seniority_tier(
     title: str,
     body: str,
@@ -459,16 +532,7 @@ def calibrate_seniority_tier(
     Combine Title Seniority Tags (L1–L4) + Action Verb Weighting to produce a
     calibrated seniority tier for any job posting.
     """
-    t_low = (title or "").lower()
-    inferred_title_level = None
-    if re.search(r"\b(chief|cio|cto|cdo|ciso|coo|ceo|vp|vice\s+president|svp|evp|managing\s+director|geschäftsführer|vorstand)\b", t_low):
-        inferred_title_level = "Executive"
-    elif re.search(r"\b(director|head\s+of|bereichsleiter\w*|abteilungsleiter\w*|leiter\w*\s+it|global\s+head)\b", t_low):
-        inferred_title_level = "Director"
-    elif re.search(r"\b(manager|principal|lead|teamleiter\w*|architect|partner|senior)\b", t_low):
-        inferred_title_level = "Mid-Senior Level"
-    elif re.search(r"\b(junior|intern|trainee|associate|working\s+student|praktikant\w*)\b", t_low):
-        inferred_title_level = "Associate"
+    inferred_title_level = title_seniority_level(title)
 
     verb_info = compute_action_verb_altitude(title, body)
     eff_level = experience_level or inferred_title_level or verb_info.get("implied_level") or "Mid-Senior Level"

@@ -743,7 +743,16 @@ class LinkedInBrowserService:
                 logger.warning(f"[LinkedIn] Could not derive search parameters: {e}")
 
         if not keywords_list:
-            keywords_list = ["IT Director", "Head of IT"]
+            # No target title in the profile. Searching someone else's titles
+            # would fill this user's matches with irrelevant jobs; say so instead.
+            logger.warning("[LinkedIn] No target job title in the profile; nothing to search for.")
+            try:
+                from app.services.system_issues import raise_issue
+                if db:
+                    raise_issue(db, "linkedin_no_target_title", "LinkedIn search skipped: no target job title",
+                                "Set a target job title under Dashboard > Job Preferences so LinkedIn knows what to search for.")
+            except Exception:
+                pass
 
         return keywords_list, f_e_code, country
 
@@ -777,7 +786,7 @@ class LinkedInBrowserService:
             f"https://www.linkedin.com/jobs/search/"
             f"?keywords={quote_plus(kw)}"
             f"{location_param}"
-            f"&f_E={f_e}"         # Seniority level filter (4: Mid-Senior, 5: Director, 6: Executive)
+            f"{'&f_E=' + f_e if f_e else ''}"  # Seniority filter from the profile's target level; none if unknown
             f"&f_TPR={tpr}"       # Time Posted Range (r86400 = Past 24h Fast-Lane, r604800 = Past 7 Days)
             f"&sortBy=DD"         # Date Descending (newest active openings first)
         )

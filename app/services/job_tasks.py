@@ -485,8 +485,8 @@ async def batch_apply_worker(
                 if app_row.job_opportunity is not None:
                     liveness_svc.apply_verdict(db, app_row.job_opportunity, verdict)
                 if verdict.is_definitive_dead:
-                    app_row.status = "rejected"
-                    app_row.intervention_message = f"Posting closed before apply: {verdict.reason}"
+                    from app.services.application_status import mark_job_closed
+                    mark_job_closed(app_row, f"Posting closed before apply: {verdict.reason}. Nothing was submitted.")
                     db.commit()
                     skipped_closed += 1
                     handle.progress(i, f"[{i}/{len(apps)}] Skipped closed posting: {title}")

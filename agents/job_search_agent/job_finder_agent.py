@@ -1043,8 +1043,22 @@ class JobFinderAgent:
         gov = gov if gov is not None else self._get_governance(profile.user_id)
         tier1 = [k.lower() for k in gov.get("tier1_keywords", [])]
         tier2 = [k.lower() for k in gov.get("tier2_keywords", [])]
-        target_role = (profile.desired_job_title or "").lower()
-
+        from app.services.profile_governance import target_titles
+        from app.services.job_refinement import title_seniority_rank
+        titles = target_titles(profile.desired_job_title)
+        # The titles in the target field, not the whole headline: "Swiss
+        # C-Permit | ServiceNow & SAP" made "permit" and "sap" discipline words.
+        target_role = " ".join(titles).lower()
+        target_ranks = [r for r in (title_seniority_rank(t) for t in titles) if r is not None]
+        target_rank = target_ranks[0] if target_ranks else None
+        job_rank = title_seniority_rank(title)
+        # The target's level or one above. "IT Team Lead" used to count as a
+        # level match for an "IT Director" target because ANY seniority word
+        # did — manager, lead and officer were treated as director. One level
+        # below is now right-field-wrong-level (the discipline band); two below
+        # is ineligible (`_evaluate_eligibility`).
+        level_match = (target_rank is not None and job_rank is not None
+                       and target_rank <= job_rank <= target_rank + 1)
         components["base"] = HEURISTIC_WEIGHTS.get("BASE_SCORE", 20)
 
         # 1. Target title match, in three tiers.
@@ -1057,8 +1071,11 @@ class JobFinderAgent:
         #    word "director" alone.
         job_tokens = _title_tokens(t_lower)
         want_seniority, want_discipline = split_target_title(target_role)
-        has_seniority = bool(job_tokens & want_seniority) or bool(
-            job_tokens & SENIORITY_TOKENS and want_seniority)
+        if target_rank is not None:
+            has_seniority = level_match
+        else:
+            # The target states no level: fall back to sharing a level word.
+            has_seniority = bool(job_tokens & want_seniority)
         has_discipline = bool(job_tokens & want_discipline)
 
         if self._kw_hit(t_lower, tier1):
@@ -1083,7 +1100,7 @@ class JobFinderAgent:
         verb_info = compute_action_verb_altitude(title or "", snippet or "")
 
         if "title_role" not in components and "title_exact" not in components:
-            if job_tokens & SENIORITY_TOKENS:
+            if level_match:
                 components["seniority"] = HEURISTIC_WEIGHTS.get("SENIORITY_MATCH", 15)
             elif want_seniority and verb_info.get("implied_level") == "Director":
                 # Title was ambiguous (e.g. "AI Transformation Lead" or "Enterprise Architect"),
@@ -1256,10 +1273,13 @@ class JobFinderAgent:
             return ProfileGovernanceService.get_user_governance(self.db, user_id)
         except Exception as e:
             logger.warning(f"Governance lookup failed for user {user_id}: {e}")
+            # Degrade to the profile's own titles, never another user's career.
+            from app.services.profile_governance import target_titles
+            profile = self.db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
             return {
-                "exclusion_keywords": ["helpdesk", "technician", "junior", "intern"],
-                "tier1_keywords": ["IT Director", "Head of IT"],
-                "tier2_keywords": ["Digital Transformation", "IT Management"],
+                "exclusion_keywords": [],
+                "tier1_keywords": target_titles(profile.desired_job_title if profile else None),
+                "tier2_keywords": [],
             }
 
     def _evaluate_eligibility(
@@ -1299,6 +1319,20 @@ class JobFinderAgent:
             for ex in gov.get("exclusion_keywords", []):
                 if self._kw_hit(t_lower, [ex]):
                     return False, f"Hands-on role excluded for leadership target: {ex}"
+
+        # 3. Seniority two or more levels below the target, as positive evidence
+        #    from both titles. EY "Tax Consultant (Graduate)" reached a
+        #    Director-level candidate's queue — and was submitted — because no
+        #    rule compared levels at all. A title that states no level is
+        #    unknown and passes (§5 invariant 2).
+        from app.services.profile_governance import target_titles
+        from app.services.job_refinement import title_seniority_rank, TIER_TO_LEVEL
+        target_ranks = [r for r in (title_seniority_rank(t) for t in target_titles(profile.desired_job_title))
+                        if r is not None]
+        job_rank = title_seniority_rank(title)
+        if target_ranks and job_rank is not None and job_rank <= target_ranks[0] - 2:
+            return False, (f"Seniority mismatch: L{job_rank} {TIER_TO_LEVEL[job_rank]} role "
+                           f"for an L{target_ranks[0]} {TIER_TO_LEVEL[target_ranks[0]]} target")
 
         return True, None
 
@@ -1359,28 +1393,14 @@ class JobFinderAgent:
         # --- Experience level (title only) ---
         # Order matters: Executive outranks Director ("Managing Director"),
         # and Associate outranks Mid-Senior ("Junior Project Lead").
-        level: Optional[str] = None
-        if self._kw_hit(title_l, [
-            "executive", "chief", "c-level", "president", "ceo", "cto", "cfo",
-            "coo", "cio", "ciso", "chro", "geschäftsführer", "vorstand",
-            "managing director",
-        ]):
+        # One rule (§5 invariant 12): the same ranking calibration, scoring
+        # and eligibility read. This block used to be a third, different copy.
+        from app.services.job_refinement import title_seniority_level
+        level: Optional[str] = title_seniority_level(title_l)
+        # "Executive" alone is not a level: "Executive Assistant", "Account Executive".
+        if level is None and self._kw_hit(title_l, ["c-level"]):
             level = "Executive"
-        elif self._kw_hit(title_l, [
-            "director", "direktor", "head", "vp", "vice president",
-            "bereichsleiter", "abteilungsleiter", "leiter", "leitung",
-        ]):
-            level = "Director"
-        elif self._kw_hit(title_l, [
-            "intern", "internship", "praktikum", "praktikant", "trainee",
-            "junior", "entry level", "entry-level", "apprentice", "lehrling",
-            "working student", "werkstudent", "graduate program",
-        ]):
-            level = "Associate"
-        elif self._kw_hit(title_l, [
-            "senior", "sr", "sr.", "principal", "lead", "expert", "erfahren",
-            "experienced",
-        ]):
+        elif level is None and self._kw_hit(title_l, ["expert", "erfahren", "experienced"]):
             level = "Mid-Senior Level"
 
         # --- Work mode (title + description) ---

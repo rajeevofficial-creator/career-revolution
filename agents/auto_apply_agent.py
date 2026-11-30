@@ -1888,6 +1888,46 @@ def _earliest_start_from_notice(notice) -> str:
     return f"01.{mo:02d}.{y}"
 
 
+
+# ── Portal probe progress (§0.7 rule 1) ─────────────────────────────────────
+#: States that are not themselves progress. Visiting one of these three times in
+#: one probe means the portal is going in circles, even if never twice in a row.
+_NON_PROGRESS_BUCKETS = ("auth", "overlay", "unknown", "loading", "redirect")
+MAX_BUCKET_VISITS = 3
+_MISSING_PAGE = (
+    "page not found", "404", "no longer available", "job not found", "position not found",
+    "this job is no longer", "seite nicht gefunden", "nicht mehr verfügbar", "existiert nicht",
+    "page introuvable", "n'est plus disponible", "pagina non trovata",
+)
+
+
+def looks_like_missing_page(page_text: str, step_label: str = "") -> bool:
+    blob = f"{step_label or ''} {page_text or ''}".lower()
+    return any(k in blob for k in _MISSING_PAGE)
+
+
+def probe_progress_verdict(history: list, state, fields) -> "Optional[str]":
+    """
+    Record this probe step; return why to stop, or None.
+
+    The earlier guard stopped only on the SAME state twice IN A ROW. On
+    2026-11-30 job-room went login -> login -> overlay -> login -> login: the
+    overlay broke every run of repeats, and the sixth identical prompt was
+    refused by the budget's loop detector instead. LOGIN and REGISTER count as
+    one "auth" bucket so a portal cannot alternate between them either.
+    """
+    value = getattr(state, "value", str(state))
+    bucket = "auth" if value in ("login", "register") else value
+    sig = (bucket, len(fields or []),
+           tuple((f.get("label") or f.get("name") or "")[:20] for f in (fields or [])[:5]))
+    history.append(sig)
+    if history[-3:] == [sig, sig, sig]:
+        return f"same page three times in a row ({value})"
+    if bucket in _NON_PROGRESS_BUCKETS and sum(1 for h in history if h[0] == bucket) >= MAX_BUCKET_VISITS:
+        return f"returned to a {bucket} page {MAX_BUCKET_VISITS} times"
+    return None
+
+
 class AutoApplyAgent:
     """Orchestrates the full auto-apply process for a given JobApplication."""
 
@@ -2160,7 +2200,7 @@ class AutoApplyAgent:
                     )
             msg = (f"This posting was withdrawn on job-room.ch (status {ad.status}). "
                    "Nothing was submitted, and it has been removed from your matches.")
-            self._set_status(application, "draft", msg, log + [msg])
+            self._set_status(application, "closed", f"[job_closed] {msg}", log + [msg])
             return {"status": "closed", "message": msg}, None
 
         if ad.is_open is None and ad.error:
@@ -2187,6 +2227,96 @@ class AutoApplyAgent:
                    "to find the employer's contact details.")
         self._set_status(application, "requires_intervention", msg, log + [msg])
         return {"status": "intervention", "message": msg, "channel": ad.channel}, None
+
+    def _resolve_target(self, application: JobApplication, url: str) -> dict:
+        """Where this application is actually submitted — resolved before any
+        browser opens (§0.14 rule 1). One implementation for the apply run and
+        the Prepare-time portal probe: the probe used to skip it and drove a
+        job-room listing's own login page until the LLM loop guard tripped.
+
+        Returns {"stop": result-or-None, "url", "ats", "identity", "log"}. A
+        non-None "stop" means the status is already set (closed /
+        unresolved / jobs.ch-internal) and no browser may start."""
+        ats = _detect_ats(url)
+
+        # APP-2: a job-room.ch ad is a listing, not a form. Resolve it to where
+        # one actually applies before any browser starts. It used to fall
+        # through to `generic`, which drove the job-room page itself — 56% of
+        # the catalogue, none of it ever reachable that way.
+        resolution_log: list = []
+        if ats == "jobroom":
+            stop, resolved = self._resolve_job_room(application, url, resolution_log)
+            if stop is not None:
+                return {"stop": stop, "url": url, "ats": ats, "identity": None, "log": resolution_log}
+            url = resolved
+            ats = _detect_ats(url)
+            resolution_log.append(f"Applying at the destination: {ats.upper()} ({url})")
+
+        # Consolidator Stage-2 Resolution: if the URL (or the destination resolved from job-room.ch)
+        # is a jobs.ch vacancy, resolve it via the jobs.ch public API to its real employer ATS URL
+        # (or retire it immediately if HTTP 404/410) BEFORE launching any browser!
+        if ats == "jobsch":
+            from app.services import consolidator_resolver as cr
+            from app.services.job_liveness import JobLivenessService, LivenessVerdict, DEAD
+
+            jch_ad = cr.fetch_jobs_ch_ad(url)
+            if jch_ad is not None:
+                resolution_log.append(
+                    f"jobs.ch ad {jch_ad.ad_id}: open={jch_ad.is_open}, method={jch_ad.application_method}"
+                )
+                if jch_ad.is_open is False:
+                    if application.job_opportunity_id:
+                        job = self.db.query(JobOpportunity).filter(
+                            JobOpportunity.id == application.job_opportunity_id
+                        ).first()
+                        if job is not None:
+                            JobLivenessService().apply_verdict(
+                                self.db, job,
+                                LivenessVerdict(DEAD, jch_ad.status_reason, "TAPI", jch_ad.http_status or 410),
+                            )
+                    msg = (
+                        f"This vacancy has expired on jobs.ch ({jch_ad.status_reason}). "
+                        "Nothing was submitted, and it has been removed from your matches."
+                    )
+                    self._set_status(application, "closed", f"[job_closed] {msg}", resolution_log + [msg])
+                    return {"stop": {"status": "closed", "message": msg}, "url": url, "ats": ats, "identity": None, "log": resolution_log}
+                if jch_ad.apply_url:
+                    url = jch_ad.apply_url
+                    ats = _detect_ats(url)
+                    resolution_log.append(
+                        f"jobs.ch consolidator resolved to employer ATS: {ats.upper()} ({url})"
+                    )
+                elif jch_ad.is_open is True and not jch_ad.apply_url:
+                    msg = (
+                        f"{jch_ad.company or 'This employer'} collects applications inside jobs.ch's "
+                        "own 2FA/magic-link portal rather than an external employer ATS. "
+                        "Click Open Portal to submit your prepared CV & Cover Letter directly on jobs.ch."
+                    )
+                    self._set_status(application, "requires_intervention", msg, resolution_log + [msg])
+                    return {"stop": {"status": "intervention", "message": msg}, "url": url, "ats": ats, "identity": None, "log": resolution_log}
+        # One resolver for every target (app/services/application_target.py):
+        # any consolidator other than job-room/jobs.ch is resolved through its
+        # outbound link to a known ATS, or stopped here — before a browser ever
+        # opens on a listing page. The employer portal's ATS and tenant are
+        # identified once and travel with the run.
+        ats_identity = None
+        if ats != "linkedin":
+            try:
+                from app.services.application_target import resolve_application_target
+                target = resolve_application_target(url)
+                resolution_log.extend(target.steps)
+                if target.outcome == "unresolved":
+                    self._set_status(application, "requires_intervention",
+                                     f"[consolidator_unresolved] {target.message}",
+                                     resolution_log + [target.message])
+                    return {"stop": {"status": "intervention", "message": target.message}, "url": url, "ats": ats, "identity": None, "log": resolution_log}
+                url = target.url
+                ats_identity = target.identity
+                if ats_identity.known:
+                    ats = ats_identity.platform
+            except Exception as e_t:
+                resolution_log.append(f"Target resolution skipped: {e_t}")
+        return {"stop": None, "url": url, "ats": ats, "identity": ats_identity, "log": resolution_log}
 
     async def run_automation(self, application_id: int) -> dict:
         """
@@ -2238,85 +2368,10 @@ class AutoApplyAgent:
                 application.application_url = normalized
                 self.db.commit()
 
-        ats = _detect_ats(url)
-
-        # APP-2: a job-room.ch ad is a listing, not a form. Resolve it to where
-        # one actually applies before any browser starts. It used to fall
-        # through to `generic`, which drove the job-room page itself — 56% of
-        # the catalogue, none of it ever reachable that way.
-        resolution_log: list = []
-        if ats == "jobroom":
-            stop, resolved = self._resolve_job_room(application, url, resolution_log)
-            if stop is not None:
-                return stop
-            url = resolved
-            ats = _detect_ats(url)
-            resolution_log.append(f"Applying at the destination: {ats.upper()} ({url})")
-
-        # Consolidator Stage-2 Resolution: if the URL (or the destination resolved from job-room.ch)
-        # is a jobs.ch vacancy, resolve it via the jobs.ch public API to its real employer ATS URL
-        # (or retire it immediately if HTTP 404/410) BEFORE launching any browser!
-        if ats == "jobsch":
-            from app.services import consolidator_resolver as cr
-            from app.services.job_liveness import JobLivenessService, LivenessVerdict, DEAD
-
-            jch_ad = cr.fetch_jobs_ch_ad(url)
-            if jch_ad is not None:
-                resolution_log.append(
-                    f"jobs.ch ad {jch_ad.ad_id}: open={jch_ad.is_open}, method={jch_ad.application_method}"
-                )
-                if jch_ad.is_open is False:
-                    if application.job_opportunity_id:
-                        job = self.db.query(JobOpportunity).filter(
-                            JobOpportunity.id == application.job_opportunity_id
-                        ).first()
-                        if job is not None:
-                            JobLivenessService().apply_verdict(
-                                self.db, job,
-                                LivenessVerdict(DEAD, jch_ad.status_reason, "TAPI", jch_ad.http_status or 410),
-                            )
-                    msg = (
-                        f"This vacancy has expired on jobs.ch ({jch_ad.status_reason}). "
-                        "Nothing was submitted, and it has been removed from your matches."
-                    )
-                    self._set_status(application, "draft", msg, resolution_log + [msg])
-                    return {"status": "closed", "message": msg}
-                if jch_ad.apply_url:
-                    url = jch_ad.apply_url
-                    ats = _detect_ats(url)
-                    resolution_log.append(
-                        f"jobs.ch consolidator resolved to employer ATS: {ats.upper()} ({url})"
-                    )
-                elif jch_ad.is_open is True and not jch_ad.apply_url:
-                    msg = (
-                        f"{jch_ad.company or 'This employer'} collects applications inside jobs.ch's "
-                        "own 2FA/magic-link portal rather than an external employer ATS. "
-                        "Click Open Portal to submit your prepared CV & Cover Letter directly on jobs.ch."
-                    )
-                    self._set_status(application, "requires_intervention", msg, resolution_log + [msg])
-                    return {"status": "intervention", "message": msg}
-        # One resolver for every target (app/services/application_target.py):
-        # any consolidator other than job-room/jobs.ch is resolved through its
-        # outbound link to a known ATS, or stopped here — before a browser ever
-        # opens on a listing page. The employer portal's ATS and tenant are
-        # identified once and travel with the run.
-        ats_identity = None
-        if ats != "linkedin":
-            try:
-                from app.services.application_target import resolve_application_target
-                target = resolve_application_target(url)
-                resolution_log.extend(target.steps)
-                if target.outcome == "unresolved":
-                    self._set_status(application, "requires_intervention",
-                                     f"[consolidator_unresolved] {target.message}",
-                                     resolution_log + [target.message])
-                    return {"status": "intervention", "message": target.message}
-                url = target.url
-                ats_identity = target.identity
-                if ats_identity.known:
-                    ats = ats_identity.platform
-            except Exception as e_t:
-                resolution_log.append(f"Target resolution skipped: {e_t}")
+        resolved_t = self._resolve_target(application, url)
+        if resolved_t["stop"] is not None:
+            return resolved_t["stop"]
+        url, ats, ats_identity, resolution_log = resolved_t["url"], resolved_t["ats"], resolved_t["identity"], resolved_t["log"]
 
         # Clear the previous run's evidence before starting, or the modal shows
         # a screenshot of a page this run never visited — a stale diagnosis is
@@ -2603,7 +2658,17 @@ class AutoApplyAgent:
         if not url:
             return {"status": "skipped", "message": "No URL to probe"}
 
-        app_data = self._get_app_data(application, user, profile, creds)
+        # Resolve the real application target first: a closed ad or a listing
+        # with no route to the employer must not be driven in a browser.
+        resolved_t = self._resolve_target(application, url)
+        if resolved_t["stop"] is not None:
+            stop = resolved_t["stop"]
+            return {"status": stop.get("status"), "message": stop.get("message"),
+                    "is_live_open": stop.get("status") != "closed",
+                    "portal_mode": "auto_apply:blocked", "issue_code": "target_unresolved" if stop.get("status") != "closed" else "job_closed"}
+        url = resolved_t["url"]
+
+        app_data = self._get_app_data(application, user, profile, creds, ats_identity=resolved_t["identity"])
         app_data["url"] = url
         dom = urlparse(url).netloc.lower()
         co_name = app_data.get("company") or dom
@@ -2664,8 +2729,7 @@ class AutoApplyAgent:
                         pass
                     orch = ApplyOrchestrator(provider=app_data.get("llm_provider", "gemini"))
                     orch._new_account = None
-                    prev_probe_sig = None
-                    same_probe_count = 0
+                    probe_history: list = []
 
                     try:
                         await page.goto(url, wait_until="domcontentloaded", timeout=35000)
@@ -2687,26 +2751,41 @@ class AutoApplyAgent:
                                 issue_code = "llm_refused"
                                 reason = analysis.raw.get("error") or "LLM budget/loop guard refused analysis"
                                 break
-                            probe_sig = (
-                                analysis.state,
-                                len(analysis.fields or []),
-                                tuple((f.get("label") or f.get("name") or "")[:20] for f in (analysis.fields or [])[:5]),
-                            )
-                            if probe_sig == prev_probe_sig:
-                                same_probe_count += 1
-                                if same_probe_count >= 2:
-                                    portal_mode = "auto_apply:assisted"
-                                    issue_code = "portal_stuck"
-                                    reason = f"Portal did not advance from '{analysis.step_label or analysis.state.value}' — use Open Portal"
-                                    break
-                            else:
-                                same_probe_count = 0
-                            prev_probe_sig = probe_sig
+                            stuck = probe_progress_verdict(probe_history, analysis.state, analysis.fields)
+                            if stuck:
+                                portal_mode = "auto_apply:assisted"
+                                issue_code = "portal_stuck"
+                                reason = f"Portal did not advance from '{analysis.step_label or analysis.state.value}' ({stuck}) — use Open Portal"
+                                log.append(f"[PortalProbe] Stopped: {stuck}")
+                                break
 
                             if analysis.state == PageState.CAPTCHA:
                                 portal_mode = "auto_apply:blocked"
                                 issue_code = "captcha_or_mfa"
                                 reason = "CAPTCHA detected on portal — requires Open Portal"
+                                break
+
+                            # Every state has a branch (§0.7 rule 2). These four used to
+                            # fall through to the next step and re-send the same DOM
+                            # prompt: a LinkedIn "Page Not Found" cost three calls.
+                            if analysis.state in (PageState.UNKNOWN, PageState.LOADING,
+                                                  PageState.REDIRECT, PageState.SUCCESS):
+                                try:
+                                    page_text = f"{await page.title()} {(await page.inner_text('body'))[:2000]}"
+                                except Exception:
+                                    page_text = ""
+                                if looks_like_missing_page(page_text, analysis.step_label):
+                                    is_live_open = False
+                                    portal_mode = "auto_apply:assisted"
+                                    issue_code = "job_closed"
+                                    reason = f"The posting page says it no longer exists ('{analysis.step_label}')"
+                                    break
+                                if analysis.state in (PageState.LOADING, PageState.REDIRECT):
+                                    await _human_delay(2500, 4000)
+                                    continue   # bounded by probe_progress_verdict
+                                portal_mode = "auto_apply:assisted"
+                                issue_code = "portal_unrecognised"
+                                reason = f"Portal page not recognised ('{analysis.step_label or analysis.state.value}') — use Open Portal"
                                 break
 
                             if analysis.state == PageState.JOB_DESCRIPTION:

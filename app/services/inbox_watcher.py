@@ -326,7 +326,7 @@ def scan_user_inbox_sync(db: Session, user_id: int, days_back: int = 5, send_wha
                     elif category == "interview" and app.status in _PRE_SUBMISSION_STATUSES + ("applied",):
                         app.status = "interviewing"
                         app.intervention_message = f"Interview invitation by email: {evidence}"[:500]
-                    elif category == "rejection" and app.status not in ("interviewing", "offered"):
+                    elif category == "rejection" and app.status in _PRE_SUBMISSION_STATUSES + ("applied",):
                         app.status = "rejected"
                         app.intervention_message = f"Rejected by email: {evidence}"[:500]
 

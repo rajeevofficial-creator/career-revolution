@@ -339,3 +339,58 @@ def employer_terms_from_job(job_description: str, company: str = "",
     """Tokens the posting itself introduces, so naming the employer is not a claim."""
     blob = " ".join([job_description or "", company or "", title or ""]).lower()
     return list(set(re.findall(r"[a-z0-9][a-z0-9+#./-]*", blob)))
+
+
+# ── Letter consistency ────────────────────────────────────────────────────────
+# Production symptom (Brack.Alltron #15, submitted 2026-11-30): the letter
+# expressed interest in "the Head of IT & Digital Transformation role" — the
+# candidate's own headline — for a "Head of Engineering Market Insights"
+# posting, and listed the same achievement twice. Naming the wrong job is
+# falsifiable and fatal to the application, so it is a hard finding; no model
+# is needed to see it.
+
+_ROLE_MENTION = re.compile(
+    r"(?i)\b(?:the|this|your)\s+((?:[a-z0-9&][\w&/+.\-]*\s+){0,8}?[a-z0-9&][\w&/+.\-]*)\s+(?:role|position|vacancy|opening|stelle|poste)\b")
+_TITLE_NOISE = re.compile(r"(?i)\((?:[mwfdxa]/?){1,4}\)|\(a\)|\d+\s*%(?:\s*-\s*\d+\s*%)?|\bm/w/d\b|\bf/m/d\b|\bm/f/x/d\b")
+_TITLE_STOP = {"of", "and", "the", "for", "in", "at", "&", "-", "–", "a", "an", "und", "de", "et", "senior", "sr"}
+
+
+def _title_tokens(title: str) -> Set[str]:
+    t = _TITLE_NOISE.sub(" ", title or "")
+    return {w for w in re.findall(r"[a-z0-9äöüéèà+#]+", t.lower()) if w not in _TITLE_STOP and len(w) > 1}
+
+
+def _bullets(text: str) -> List[str]:
+    return [re.sub(r"\s+", " ", m.group(1)).strip()
+            for m in re.finditer(r"(?m)^\s*[-*•]\s+(.+)$", text or "")]
+
+
+def check_letter_consistency(cover_letter: str, job_title: str,
+                             profile_titles: Sequence[str] = ()) -> List[GroundingFinding]:
+    """Hard findings for a letter that names a different job than the one
+    applied for, or repeats an achievement bullet."""
+    out: List[GroundingFinding] = []
+    target = _title_tokens(job_title)
+    if target:
+        for m in _ROLE_MENTION.finditer(cover_letter or ""):
+            named = _title_tokens(m.group(1))
+            if len(named) < 2:
+                continue          # "this role", "the Director role" — too little to judge
+            overlap = len(named & target) / len(named)
+            is_profile_title = any(named and named <= _title_tokens(p) for p in profile_titles if p)
+            if overlap < 0.5 or (is_profile_title and overlap < 1):
+                out.append(GroundingFinding(
+                    term=f"names the role as '{m.group(1).strip()}' (applying for '{job_title}')",
+                    severity="hard", kind="wrong_role", context=_sentence_for(cover_letter, m.group(0))))
+    bl = _bullets(cover_letter)
+    for i in range(len(bl)):
+        a = set(re.findall(r"[a-z0-9]+", bl[i].lower()))
+        for j in range(i + 1, len(bl)):
+            b = set(re.findall(r"[a-z0-9]+", bl[j].lower()))
+            # 0.45: measured on every stored letter, the only pair above 0.35 was
+            # Brack #15's genuine repeat (0.48).
+            if a and b and len(a & b) / min(len(a), len(b)) >= 0.45:
+                out.append(GroundingFinding(
+                    term=f"repeats an achievement: '{bl[j][:70]}'", severity="hard",
+                    kind="duplicate", context=bl[j][:200]))
+    return out

@@ -144,30 +144,15 @@ class TestATSTailoringUpgrades:
         assert set(ordered[:3]) == {"SAP S/4HANA", "LangGraph", "ServiceNow"}
         assert ordered[-1] in ("COBOL Legacy", "IT Strategy", "Vendor Management")
 
-    def test_persona_directive_adapts_to_role_archetype(self):
-        pharma = JobPreparationAgent._select_persona_directive(
-            "Head of IT Operations",
-            "Novartis Pharma AG",
-            "Lead GxP regulated ERP SAP S/4HANA and global ITIL service delivery in Basel.",
-            {"company_profile": "Global pharmaceutical and life sciences leader"},
+    def test_lead_directive_comes_from_the_posting_not_a_persona_list(self):
+        """The lead is the posting's own top requirements, whatever the field."""
+        d = JobPreparationAgent._lead_directive(
+            "Head of Engineering Market Insights",
+            ["competitive intelligence", "market research", "stakeholder reporting"],
         )
-        assert "REGULATED ENTERPRISE" in pharma
-
-        advisory = JobPreparationAgent._select_persona_directive(
-            "Partner Technology Advisory",
-            "Deloitte Consulting",
-            "Drive commercial client origination, P&L growth, M&A carve-out synergies and vendor outsourcing.",
-            {"company_profile": "Management consulting practice"},
-        )
-        assert "COMMERCIAL, ADVISORY & DEALMAKER" in advisory
-
-        ai_role = JobPreparationAgent._select_persona_directive(
-            "VP GenAI & Data Platforms",
-            "AI Tech Lab",
-            "Build agentic RAG, LLM, machine learning and cloud native data analytics platforms.",
-            {"company_profile": "AI innovation leader"},
-        )
-        assert "AI, DATA & DIGITAL TRANSFORMATION" in ai_role
+        assert "competitive intelligence" in d and "market research" in d
+        for persona in ("REGULATED ENTERPRISE", "DEALMAKER", "AI, DATA & DIGITAL"):
+            assert persona not in d
 
 
 def _run_sync(coro):

@@ -943,8 +943,8 @@ Return ONLY a valid JSON object with this exact schema:
             ],
             "recommended_desired_title": {
                 "current": user_data.get("desired_title") or "",
-                "suggested": user_data.get("desired_title") or "CIO | Head of IT & Digital Transformation | AI & Technology Leader",
-                "rationale": "Combines core executive IT leadership titles with transformation and AI positioning.",
+                "suggested": user_data.get("desired_title") or "",
+                "rationale": "Your own target title; set one under Job Preferences if this is empty.",
             },
             "recommended_summary": {
                 "suggested": suggested_summary,

@@ -211,6 +211,10 @@ Every loop that calls `LLMBridge` (`bridge.text()`, `bridge.vision()`, `bridge.m
    Call `llm_budget.reset_loop_state()` at the start of an independent user-initiated or batch-item run (`ApplyOrchestrator.run()`, `probe_and_prepare_portal()`) so back-to-back applications on the same ATS domain do not false-positive across separate jobs, while keeping the guard active across all iterations *within* a run.
 5. **Use deterministic DOM classification before calling an LLM on known ATS shells.**
    If the page state can be determined from deterministic DOM selectors (e.g., SAP SuccessFactors `#career_ns` / `span[id$="_submitBtn"]`, Workday `[data-automation-id="createAccountSubmitButton" | "signInSubmitButton" | "bottom-navigation-next-button" | "adventureButton"]`), return the `PageAnalysis` deterministically in `PageAnalyst.analyse()` rather than spending a DeepSeek call on every step.
+6. **A loop guard must catch oscillation, not only consecutive repeats.**
+   Measured 2026-11-30 (job-room, EY #33): login → login → cookie overlay → login → login. The overlay reset every "same state twice in a row" counter, and the sixth identical prompt reached the budget's loop detector. The probe uses `auto_apply_agent.probe_progress_verdict()`: three identical consecutive states **or** a third visit to any non-progress bucket (`auth` = LOGIN+REGISTER, `overlay`, `unknown`, `loading`, `redirect`) in one run stops it. `ApplyOrchestrator.run()` is bounded the same way by its per-application budget (`MAX_LLM_CALLS_WITHOUT_PROGRESS`, reset only by a never-before-seen page). Any new loop reuses one of these — never a fresh counter.
+7. **A missing page is a verdict, not a reason to try again.** `looks_like_missing_page()` ("Page Not Found", "nicht mehr verfügbar", "page introuvable" …) marks the job closed at once. A dead LinkedIn page once cost three DOM-classification calls.
+8. **Resolve the target before the probe opens a browser** (§0.14 rule 1). Both the apply run and the Prepare-time probe call `AutoApplyAgent._resolve_target()`; a withdrawn job-room ad or an unresolvable listing stops there for free.
 
 ### 0.8 Problems go on the banner, not only in the log
 
@@ -428,7 +432,10 @@ by the LLM on every page.
    a consolidator (jobs.ch, job-room.ch, recruiters) is a *listing*. job-room and
    jobs.ch resolve via their APIs; any other listing via its outbound link to a
    known ATS. No link → stop with `[consolidator_unresolved]`; a listing page is
-   never filled as if it were an application form.
+   never filled as if it were an application form. **One entry point:**
+   `AutoApplyAgent._resolve_target()` serves both the apply run and the
+   Prepare-time portal probe. The probe once had its own path and drove
+   job-room's login page until the loop guard refused.
 2. **Identify platform + tenant.** `app/services/ats_identity.py`: host rules,
    then page fingerprints for career sites on the employer's own domain
    (careers.ey.com is SuccessFactors tenant `EYHRISPRD1`). Host-only detection
@@ -446,8 +453,141 @@ by the LLM on every page.
    reports first-time account success, sign-in success, resets and submissions
    per platform, with the top failures. A platform below target shows up there.
 
+7. **An account's Auto-Apply Mode is derived from evidence, never typed.**
+   `app/services/portal_account_mode.py` computes `full_auto` /
+   `auto_unconfirmed` / `not_proven` server-side from `PortalEvent` rows,
+   submitted applications and employer e-mail evidence ("Confirmed by email: …"
+   in `intervention_message`). A label written by hand or by an agent's notes is
+   a claim; the mode shown in the UI must be reproducible from the database.
+
 Platforms without a playbook use the generic orchestrator path. Add a platform
 by adding its identity rules and a playbook — never a `"x" in page.url` branch.
+
+### 0.15 No user's data lives in code — the profile is the only source
+
+**This is an architecture rule, not a style rule.** The app is multi-user
+(§0.1); anything about one person written into code becomes every other user's
+default, silently. Measured on 2026-11-30, all of these had shipped:
+
+| Where | What was hardcoded |
+|---|---|
+| `job_preparation_agent.py` | DOB, phone, street address, LinkedIn URL, nationality "India", marital status "Married", "Swiss C-Permit" as fallbacks |
+| writer prompt | "cite CHF 120M synergies / CHF 70M savings", "DACH market expertise", "deal origination" for every letter |
+| `profile_context.py` | one user's full competency matrix (ISO 27001, NIS2, DORA, FINMA, SAP …) for any profile without one — **and the same function feeds the grounding corpus, so those claims were also approved by the §0.9 check** |
+| `profile_governance.py` / finder | target "IT Director", industry "IT Management", sector "Technology", always "Digital Transformation", exact-title keywords "Head of IT" / "Director IT", skills "IT Strategy …" |
+| LinkedIn search | "IT Director" / "Head of IT" when the profile had no title |
+| headline / social / UI | one user's headline, positioning, e-mail address as defaults |
+
+Rules:
+
+- **Missing means empty.** A fact the profile does not hold is `""`/`None`/`[]`
+  and the template hides the row (`cv_template_modern.html` wraps every
+  personal and contact row in `{% if %}`). Never another person's value, never a
+  "typical" value.
+- **No user-specific literals in product code** — names, e-mails, phone numbers,
+  addresses, birth dates, URLs, employers, figures, headlines, career angles.
+  Examples inside prompts must be generic too (no real name in a sign-off
+  example). Tests may use fixtures; product code may not.
+- **A sparse profile degrades loudly.** No target title → LinkedIn searches
+  nothing and raises `linkedin_no_target_title` on the banner (§0.8); it never
+  searches somebody else's titles.
+- **Domain vocabulary is data, not a default.** Synonym families
+  (`TITLE_SYNONYMS`) may exist for any field, but they are *looked up* from the
+  user's own titles, never *substituted* for them.
+- **The target field may hold a whole headline.** `profile_governance.target_titles()`
+  is the only reader: it keeps segments that state a level or a role noun and
+  drops tags ("Swiss C-Permit", "ServiceNow & SAP S/4HANA"), which had become
+  discipline words in matching.
+- Guards: `tests/test_document_consistency.py::test_the_generator_carries_no_users_personal_facts`,
+  `tests/test_profile_driven_matching.py` (governance, matrix, grounding corpus).
+
+### 0.16 A generated document answers THIS posting
+
+The candidate's strongest story is not the employer's question. Reviewed on
+2026-11-30: letters to EY (Tax Consultant – Graduate; People Consulting) and to
+Brack.Alltron (Head of Engineering Market Insights), all **submitted**, named the
+candidate's own headline "Head of IT & Digital Transformation" as the role
+applied for; Brack's letter described a retailer in banking terms
+("Change-the-Bank") and repeated one achievement twice.
+
+Rules (`agents/job_preparation_agent.py`):
+
+1. **The posting decides the lead.** `_lead_directive(job_title, top_skills)`
+   tells the writer to lead with experience that answers the posting's own top
+   requirements, and to *omit* a requirement the profile has no evidence for
+   rather than reframe unrelated experience to fit it. It replaced a three-way
+   persona switch (regulated IT ops / commercial dealmaker / AI architect) — one
+   user's career angles chosen by keyword counts. **Never reintroduce a fixed
+   persona list.**
+2. **Write at the target role's level**, from `calibrate_seniority_tier()` —
+   not "executive / C-level" for every job. A graduate role does not get a
+   board-level CV.
+3. **Name the role exactly as posted.** Never the candidate's headline or
+   desired title.
+4. **Describe the employer only from its posting and company profile.** No
+   transplanted industry vocabulary.
+5. **Figures only as the profile states them**; no estimated or "illustrative"
+   numbers; no mandated metric in every bullet (that invites invention).
+6. **Distinct achievements** — the same one never appears twice.
+7. **Enforce in code** (§0.9): `claim_grounding.check_letter_consistency()` makes a
+   wrong role named (`wrong_role`) and a repeated achievement (`duplicate`) hard
+   findings — refined, then `needs_review` if they survive. Thresholds were
+   calibrated on every stored letter: duplicate = token overlap ≥ 0.45 (the only
+   pair above 0.35 was the real Brack duplicate at 0.48).
+
+### 0.17 One seniority scale — the standard tiers
+
+Seniority is the **L1–L4 tier model**: LinkedIn's experience levels mapped by
+`job_refinement.LEVEL_TO_TIER` (Associate → L1, Mid-Senior → L2, Director → L3,
+Executive → L4), labelled by `TIER_LABELS`, mirrored in the UI's tier glossary.
+Do not confuse it with the **skills ontology** (`app/services/ontology.py`):
+pillar → capability → skill, anchored to ESCO / ISCO-08 / Lightcast / O*NET.
+Both say "level"; they measure different things, and neither may be re-derived
+somewhere else.
+
+- **One title rule.** `job_refinement.title_seniority_level(title)` is the only
+  title → level function; `title_seniority_rank()` is that level's tier ordinal
+  (1–4). Calibration, Stage-1 metadata, alignment scoring, eligibility,
+  governance (LinkedIn `f_E`) and document generation all read it. There were
+  three disagreeing copies; one treated any of manager/lead/officer as equal to
+  director. **Never add a second scale or a local token list.**
+- **Title only** (§5 invariant 5); `None` when the title states no level — an
+  unknown level never excludes (§5 invariant 2).
+- Rule order: Executive → Director → entry words (junior, intern, graduate,
+  trainee, Praktikum, Werkstudent, Absolvent, Berufseinsteiger, stagiaire …) →
+  Mid-Senior (manager, lead, senior, principal …) → plain "Associate".
+  Multilingual: "Leiter/Leitung" is head-of-unit (L3) in every field, not only IT.
+- **Guards from the catalogue:** an assistant *to* an executive is not one
+  ("Executive Assistant to CFO", "Assistenz des CEO" → no executive level); a
+  deputy caps at Director ("Stv. Geschäftsführer:in", "Stv. CIO").
+- **Matching:** a full role match needs the target's tier or one above; one tier
+  below is the discipline-only band; **two or more tiers below is ineligible**
+  ("Seniority mismatch") — the rule that would have stopped EY "Tax Consultant
+  (Graduate)" reaching a director's queue.
+- **Measure before you change it.** Any edit to these rules is diffed old-vs-new
+  over the whole catalogue (tier transitions with examples) before it ships. The
+  consolidation moved 732 of 15,024 jobs (95.1% unchanged) and surfaced the
+  assistant/deputy defects that tests had not.
+
+### 0.18 A status means one thing
+
+| Status | Meaning | Set by |
+|---|---|---|
+| `rejected` | an **employer** turned the candidate down | only an employer rejection e-mail (`inbox_watcher`), and only from a pre-submission or `applied` state |
+| `closed` | the **job** closed before anything was submitted | `application_status.mark_job_closed()` — batch liveness, withdrawn job-room / expired jobs.ch ads, Prepare-time liveness |
+| `applied` / `interviewing` / `offered` | submitted | evidence (confirmation, e-mail) |
+
+- `SUBMITTED_STATUSES` and `RUNNABLE_STATUSES` live in
+  `app/services/application_status.py`; nothing else defines them.
+  `mark_job_closed()` never touches a submitted application.
+- **Run Auto is offered only for runnable statuses**; `/applications/{id}/apply`
+  returns 409 for submitted, rejected and closed.
+- **Prepare checks liveness first** and spends no model call on a dead posting.
+- The UI says "REJECTED BY EMPLOYER" / "JOB CLOSED · Not applied", never a bare
+  word the user has to interpret. Nine applications once showed REJECTED with a
+  Run Auto button although none had been submitted.
+- Backfill of old rows: `scripts/reclassify_closed_applications.py` (dry run;
+  `--apply` backs up first); a real employer rejection is never reclassified.
 
 ---
 
@@ -714,6 +854,11 @@ start_career_revolution.bat
 :: Method 2: Direct Python launch
 venv\Scripts\python.exe run.py
 ```
+* **Restarting: confirm the old process is gone.** Stopping the launching shell
+  can leave the `python.exe run.py` child holding port 8010; the new server then
+  fails to bind while `/health` still answers — from the **old** code. After a
+  restart, check the listener's PID changed (`netstat -ano | findstr :8010`)
+  before claiming the new code is live. Observed 2026-11-30.
 * **Frontend & Backend Base URL**: `http://localhost:8010`
 * **Swagger API Docs**: `http://localhost:8010/docs`
 
@@ -1295,6 +1440,25 @@ set rather than an error — the failure mode is always a blank screen.
    capture and Stage 2. `align_jobs()` once did both, and reported jobs as
    scored that it had skipped (REG-1).
 
+19. **No user's data in product code.** Personal facts, career figures,
+    headlines, competency lists, search titles and e-mail addresses come from the
+    profile or are empty. A fallback to one user's values is a multi-user data
+    leak and, through the grounding corpus, a §0.9 bypass. See §0.15.
+
+20. **One seniority scale.** `title_seniority_level()` / `title_seniority_rank()`
+    over the standard L1–L4 tiers is the only title → level rule; two or more
+    tiers below the target is ineligible; a title with no level is unknown,
+    never excluded. See §0.17.
+
+21. **`rejected` is an employer's word; `closed` is the job's.** Only an
+    employer e-mail sets `rejected`; a dead posting before submission is
+    `closed` via `mark_job_closed()`; neither offers Run Auto. See §0.18.
+
+22. **A document names the posting's role and answers the posting's
+    requirements.** No persona lists, no fixed executive framing, no
+    transplanted domain vocabulary; wrong role named or a repeated achievement
+    is a hard grounding finding. See §0.16.
+
 ### Known gaps (not yet fixed)
 
 > Recorded deliberately per §0.3 — accepted decisions, not oversights.
@@ -1328,6 +1492,25 @@ set rather than an error — the failure mode is always a blank screen.
 - **`SECRET_KEY` has two sources of truth.** `auth.py` reads `os.getenv` at
   import and ignores `settings.secret_key`, falling back to the dev default
   committed in the repo. *(X1)*
+- **Matching is lexical, and its requirement vocabulary is one career.** The
+  ontology's 22 capability labels match one user's competency matrix word for
+  word, so a requirement outside it (market research, tax, clinical) is
+  invisible to the deterministic ranker; `UNRELATED_DOMAINS` is a hand-written
+  blocklist. The LLM's `top_skills` and the §0.16 lead directive compensate in
+  generation, not in matching. Successor: semantic requirement ↔ profile
+  matching, field- and language-agnostic.
+- **job-room ingestion keywords are an IT selection.** `ingestion_service`
+  queries the shared catalogue with fixed IT terms when no keyword is given —
+  a market-scope decision for a shared table (§0.4) that needs an owner, not a
+  per-user default.
+- **No numeric-claim guard and a truncated critic.** The grounding gate does
+  not check figures (none were invented in the 2026-11-30 sample, but nothing
+  prevents it), and `_audit_content` sees the CV cut to 2,000 characters.
+- **Recruiter job-ad pages with an apply CTA and no form** (Consult & Pepper)
+  are misread as a form step; classify them deterministically as
+  `job_description`.
+- **Confirmation e-mails with identical subjects** (EY #5/#19) are not
+  attached; match by time proximity to the submission.
 - Long crawls now run in a background task with progress
   (`/jobs/refresh-async`, `/tasks/{id}`), and liveness re-validation, enrichment
   and `posted_at` all exist — these were listed as gaps in v1.0 and are done.
@@ -1338,7 +1521,11 @@ set rather than an error — the failure mode is always a blank screen.
 venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-**719 tests** across twenty-two suites (710 passing; the 7 failures are recorded as REG-2 in PENDING_ACTIONS.md and predate this count):
+**921 tests** collected (2026-11-30: 917 passing; 2 known failures —
+`test_market_intelligence::test_competency_gap_classification_and_apply_upgrades`
+and `test_posting_capture::...::test_single_dead_verdict_does_not_retire_on_first_strike`,
+both failing before the 2026-11-30 changes too — plus the 2 `test_e2e_pipeline.py` errors below).
+The table lists the main suites:
 
 | Suite | Tests | Covers |
 |---|---|---|
@@ -1364,6 +1551,13 @@ venv\Scripts\python.exe -m pytest tests\ -q
 | `test_mass_assignment.py` | 17 | No column is writable from a request body unless the endpoint names it; the grounding gate has no client off-switch |
 | `test_upload_security.py` | 33 | No static mount, ownership on every file route, extension/magic-byte/size gates, filename sanitisation |
 | `test_applying_engine.py` | 5 | Application preparation |
+| `test_profile_driven_matching.py` | 30 | §0.15/§0.17: no one's career in governance or the matrix fallback; one L1–L4 scale; graduate ineligible for a director; assistant/deputy guards; headline tags are not disciplines |
+| `test_document_consistency.py` | 8 | §0.16: wrong role named and repeated achievements block; no personal facts in the generator; no fixed persona |
+| `test_application_status.py` | 10 | §0.18: `closed` vs `rejected`; batch, inbox, apply 409, backfill, Prepare spends nothing on a dead posting |
+| `test_portal_answers.py` | 52 | §0.13 answers from the profile only; permit by nationality; probe oscillation guard; every PageState has a probe branch |
+| `test_portal_account_mode.py` | 8 | §0.14.7: account mode derived from evidence |
+| `test_hidden_widgets.py` | 10 | Native controls behind styled widgets; questions labelled in a preceding row |
+| `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
 
 `tests/test_e2e_pipeline.py` reports **2 errors under pytest and always has** —
 it is a manual script whose functions take positional args (`user_id`, `app_id`)

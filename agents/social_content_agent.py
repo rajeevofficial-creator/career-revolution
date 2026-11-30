@@ -72,19 +72,19 @@ ALTITUDE_PERSONAS = {
         "code": "L3",
         "label": "L3 — Director / VP / Head of Function",
         "voice": (
-            "Write from the perspective of an enterprise Director / Head of IT & Transformation. "
-            "Focus on Target Operating Models (TOM), multi-million budget/portfolio governance, "
-            "global matrix execution, enterprise platform rollouts (ERP/ServiceNow/Cloud/AI), "
-            "regulatory resilience (NIS2/DORA/ISO), and organizational change leadership."
+            "Write from the perspective of a Director / Head of Function in the author's own field "
+            "(taken from their profile). Focus on operating models, budget and portfolio ownership, "
+            "cross-functional leadership and organisational change, using only topics and "
+            "frameworks the author's profile actually covers."
         ),
     },
     "L4": {
         "code": "L4",
         "label": "L4 — CXO / C-Suite / Board Advisor",
         "voice": (
-            "Write from the perspective of a C-Level Executive (CIO/CTO/CDO) and Board Advisor. "
-            "Focus on boardroom strategy, P&L/EBITDA value creation, M&A/post-merger integration, "
-            "enterprise AI economics (FinOps/TCO), sovereign risk, and macro-industry shifts."
+            "Write from the perspective of a C-level executive and board advisor in the author's own "
+            "field (taken from their profile). Focus on strategy, value creation, risk and industry "
+            "shifts, using only experience the author's profile actually covers."
         ),
     },
 }

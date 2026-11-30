@@ -4637,8 +4637,20 @@ async function loadApplications() {
                 'applying': 'bg-primary',
                 'applied': 'bg-success',
                 'interviewing': 'bg-primary',
-                'rejected': 'bg-danger'
+                'offered': 'bg-success',
+                'rejected': 'bg-danger',
+                'closed': 'bg-dark'
             }[app.status] || 'bg-secondary';
+            // What each status means to the user. 'rejected' = we applied and the
+            // employer said no; 'closed' = the job closed before we applied.
+            const statusLabel = {
+                'rejected': 'REJECTED BY EMPLOYER',
+                'closed': 'JOB CLOSED',
+                'requires_intervention': 'NEEDS ATTENTION',
+                'needs_review': 'NEEDS REVIEW'
+            }[app.status] || app.status.replace(/_/g, ' ').toUpperCase();
+            const escAttr = v => String(v || '').replace(/[&<>"']/g, ch => ({'&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'}[ch]));
+            const reasonText = (app.intervention_message || '').replace(/^\[[a-z0-9_]+\]\s*/i, '');
 
             let groundingHint = '';
             if (app.status === 'needs_review' && app.grounding_flags) {
@@ -4680,6 +4692,14 @@ async function loadApplications() {
                     <td>
                         ${app.status === 'applied' ? `
                             <span class="badge bg-success py-2 px-3"><i class="fas fa-check-double me-1"></i>Submitted</span>
+                        ` : (app.status === 'interviewing' || app.status === 'offered') ? `
+                            <span class="badge bg-primary py-2 px-3"><i class="fas fa-comments me-1"></i>Submitted</span>
+                        ` : app.status === 'rejected' ? `
+                            <span class="badge bg-light text-danger border border-danger py-2 px-3" title="${escAttr(reasonText)}"><i class="fas fa-envelope me-1"></i>Applied · rejected</span>
+                            <div class="extra-small text-muted mt-1 text-truncate" style="max-width: 230px;" title="${escAttr(reasonText)}">${escAttr(reasonText)}</div>
+                        ` : app.status === 'closed' ? `
+                            <span class="badge bg-light text-dark border py-2 px-3" title="${escAttr(reasonText)}"><i class="fas fa-ban me-1"></i>Not applied</span>
+                            <div class="extra-small text-muted mt-1 text-truncate" style="max-width: 230px;" title="${escAttr(reasonText)}">${escAttr(reasonText)}</div>
                         ` : app.status === 'needs_review' ? `
                             <button class="btn btn-sm btn-outline-warning" onclick="openApplicationModal(${app.id})">
                                 <i class="fas fa-magnifying-glass me-1"></i>Review First
@@ -4710,7 +4730,7 @@ async function loadApplications() {
                         `}
                     </td>
                     <td>
-                        <span class="badge ${statusClass}">${app.status.replace('_', ' ').toUpperCase()}</span>
+                        <span class="badge ${statusClass}">${statusLabel}</span>
                         <div class="extra-small text-muted mt-1">${new Date(app.generated_at).toLocaleDateString()}</div>
                     </td>
                     <td class="text-end pe-4">
@@ -8804,7 +8824,7 @@ function openFixLoginModal(appId, company, portalUrl, reason) {
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Portal Email / Username</label>
-                            <input type="email" id="fixLoginUsername" class="form-control form-control-sm" placeholder="e.g. rajeev.sharma@mail.ch">
+                            <input type="email" id="fixLoginUsername" class="form-control form-control-sm" placeholder="e.g. name@example.com">
                         </div>
                         <div class="mb-3">
                             <label class="form-label small fw-semibold">Portal Password</label>
@@ -8828,7 +8848,7 @@ function openFixLoginModal(appId, company, portalUrl, reason) {
     document.getElementById('fixLoginCompanyName').textContent = company || 'Company';
     document.getElementById('fixLoginOpenPortalLink').href = portalUrl || '#';
     document.getElementById('fixLoginReasonBox').textContent = reason || 'Portal login requires manual intervention.';
-    const defaultEmail = (document.getElementById('appEmailInput') && document.getElementById('appEmailInput').value) || 'rajeev.sharma@mail.ch';
+    const defaultEmail = (document.getElementById('appEmailInput') && document.getElementById('appEmailInput').value) || '';
     document.getElementById('fixLoginUsername').value = defaultEmail;
     document.getElementById('fixLoginPassword').value = '';
     const bsModal = new bootstrap.Modal(modalEl);
