@@ -206,15 +206,31 @@ async def test_a_job_room_ad_is_applied_at_its_destination(db, jr_application, b
     import agents.auto_apply_agent as agent_mod
 
     monkeypatch.setattr(job_room, "fetch_ad", _fake_fetch(parse_ad(AD_ID, _payload(
-        form_url="www.jobs.ch/de/stellenangebote/detail/5d566f3f"))))
+        form_url="lonza.wd3.myworkdayjobs.com/en-US/Lonza_Careers/job/CH---Stein/X_1"))))
     await agent_mod.AutoApplyAgent(db).run_automation(jr_application.id)
 
     assert browser, "no browser run happened"
     ats, url = browser[0]
-    assert url == "https://www.jobs.ch/de/stellenangebote/detail/5d566f3f", (
+    assert url == "https://lonza.wd3.myworkdayjobs.com/en-US/Lonza_Careers/job/CH---Stein/X_1", (
         "the browser was sent to the job-room page instead of where it says to apply"
     )
-    assert ats == "jobsch", "the destination's ATS was not re-detected"
+    assert ats == "workday", "the destination's ATS was not re-detected"
+
+
+async def test_a_job_room_ad_pointing_at_another_listing_is_not_driven_as_a_form(db, jr_application, browser, monkeypatch):
+    """A destination that is itself a job board (jobs.ch) with no link to the
+    employer's portal is a listing, not an application form. It used to be
+    opened in the browser and filled as if it were one."""
+    import agents.auto_apply_agent as agent_mod
+
+    monkeypatch.setattr(job_room, "fetch_ad", _fake_fetch(parse_ad(AD_ID, _payload(
+        form_url="www.jobs.ch/de/stellenangebote/detail/5d566f3f"))))
+    res = await agent_mod.AutoApplyAgent(db).run_automation(jr_application.id)
+
+    assert browser == [], "a job board's listing page was driven as an application form"
+    assert res["status"] == "intervention"
+    db.refresh(jr_application)
+    assert jr_application.intervention_message.startswith("[consolidator_unresolved]")
 
 
 async def test_a_withdrawn_ad_starts_no_browser_and_leaves_the_matches(

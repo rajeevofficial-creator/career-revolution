@@ -1889,7 +1889,8 @@ class AutoApplyAgent:
             app.auto_apply_log = json.dumps(existing)
         self.db.commit()
 
-    def _get_app_data(self, application: JobApplication, user: User, profile: UserProfile, creds: Optional[AutoApplyCredential]) -> dict:
+    def _get_app_data(self, application: JobApplication, user: User, profile: UserProfile,
+                      creds: Optional[AutoApplyCredential], ats_identity=None) -> dict:
         """Build the app_data dict passed to platform strategies, enriched with 3-Tier Ontology & Master Profile context."""
         from app.services.profile_context import build_master_context
 
@@ -1937,7 +1938,18 @@ class AutoApplyAgent:
         co_label = (company or getattr(application, "company_name", "") or "").strip()
 
         existing_acct = None
+        # 1. Exact identity: same ATS platform AND tenant. Decisive when known.
+        if ats_identity is not None and getattr(ats_identity, "known", False) and ats_identity.tenant:
+            existing_acct = (
+                self.db.query(AutoApplyAccount)
+                .filter(AutoApplyAccount.user_id == user.id,
+                        AutoApplyAccount.ats_platform == ats_identity.platform,
+                        AutoApplyAccount.ats_tenant.ilike(ats_identity.tenant))
+                .order_by(AutoApplyAccount.created_at.desc())
+                .first()
+            )
         user_accounts = (
+            [] if existing_acct is not None else
             self.db.query(AutoApplyAccount)
             .filter(AutoApplyAccount.user_id == user.id)
             .order_by(AutoApplyAccount.created_at.desc())
@@ -2267,6 +2279,29 @@ class AutoApplyAgent:
                     )
                     self._set_status(application, "requires_intervention", msg, resolution_log + [msg])
                     return {"status": "intervention", "message": msg}
+        # One resolver for every target (app/services/application_target.py):
+        # any consolidator other than job-room/jobs.ch is resolved through its
+        # outbound link to a known ATS, or stopped here — before a browser ever
+        # opens on a listing page. The employer portal's ATS and tenant are
+        # identified once and travel with the run.
+        ats_identity = None
+        if ats != "linkedin":
+            try:
+                from app.services.application_target import resolve_application_target
+                target = resolve_application_target(url)
+                resolution_log.extend(target.steps)
+                if target.outcome == "unresolved":
+                    self._set_status(application, "requires_intervention",
+                                     f"[consolidator_unresolved] {target.message}",
+                                     resolution_log + [target.message])
+                    return {"status": "intervention", "message": target.message}
+                url = target.url
+                ats_identity = target.identity
+                if ats_identity.known:
+                    ats = ats_identity.platform
+            except Exception as e_t:
+                resolution_log.append(f"Target resolution skipped: {e_t}")
+
         # Clear the previous run's evidence before starting, or the modal shows
         # a screenshot of a page this run never visited — a stale diagnosis is
         # worse than none, because it is believed.
@@ -2276,8 +2311,9 @@ class AutoApplyAgent:
                          f"Starting automation for {ats.upper()} platform...",
                          resolution_log + [f"Detected ATS: {ats.upper()}", f"Target URL: {url}"])
 
-        app_data = self._get_app_data(application, user, profile, creds)
+        app_data = self._get_app_data(application, user, profile, creds, ats_identity=ats_identity)
         app_data["url"] = url
+        app_data["ats_identity"] = ats_identity.to_dict() if ats_identity else None
         # Needed so an intervention screenshot lands in this user's own upload
         # directory, under this application (MT-1).
         app_data["application_id"] = application.id
@@ -2419,17 +2455,76 @@ class AutoApplyAgent:
         existing_log.extend(log_lines)
         application.auto_apply_log = json.dumps(existing_log[-50:])  # Keep last 50 entries
 
+        # A password the portal has ACCEPTED after an automatic reset replaces the
+        # stored one — the only path that may overwrite a saved password, because
+        # the orchestrator signed in with it before reporting it.
+        cred = result.get("credential_update") or {}
+        if cred.get("verified") and cred.get("password"):
+            acct = None
+            if cred.get("platform") and cred.get("tenant"):
+                acct = (self.db.query(AutoApplyAccount)
+                        .filter(AutoApplyAccount.user_id == application.user_id,
+                                AutoApplyAccount.ats_platform == cred["platform"],
+                                AutoApplyAccount.ats_tenant.ilike(cred["tenant"]))
+                        .first())
+            if acct is None:
+                acct = AutoApplyAccount(user_id=application.user_id, application_id=application.id,
+                                        platform_name=f"{cred.get('company') or cred.get('tenant')} ({cred.get('platform')})"[:250],
+                                        ats_platform=cred.get("platform"), ats_tenant=cred.get("tenant"))
+                self.db.add(acct)
+            acct.username = cred.get("username") or acct.username
+            acct.password = cred["password"]
+            acct.platform_url = cred.get("platform_url") or acct.platform_url
+            acct.status = "active"
+            acct.last_login_ok_at = datetime.utcnow()
+            acct.notes = "Password reset automatically by e-mail and verified by signing in."
+            new_account = None  # already stored
+
+        # Every portal step, for the per-platform success measure.
+        try:
+            from app.models.database import PortalEvent
+            ident = (app_data.get("ats_identity") or {}) if isinstance(app_data, dict) else {}
+            events = list(result.get("portal_events") or [])
+            events.append({"platform": ident.get("platform") or ats, "tenant": ident.get("tenant"), "event": "apply",
+                           "outcome": "applied" if result.get("success") else ("intervention" if result.get("intervention") else "error"),
+                           "detail": (result.get("message") or "")[:300],
+                           "first_attempt": not app_data.get("has_existing_portal_account") if isinstance(app_data, dict) else False})
+            for ev in events:
+                self.db.add(PortalEvent(user_id=application.user_id, application_id=application.id,
+                                        platform=ev.get("platform") or "unknown", tenant=ev.get("tenant"),
+                                        event=ev.get("event"), outcome=ev.get("outcome"),
+                                        first_attempt=bool(ev.get("first_attempt")), detail=ev.get("detail")))
+                if ev.get("event") == "sign_in" and ev.get("outcome") == "ok" and ev.get("tenant"):
+                    a = (self.db.query(AutoApplyAccount)
+                         .filter(AutoApplyAccount.user_id == application.user_id,
+                                 AutoApplyAccount.ats_platform == ev.get("platform"),
+                                 AutoApplyAccount.ats_tenant.ilike(ev["tenant"])).first())
+                    if a:
+                        a.status, a.last_login_ok_at = "active", datetime.utcnow()
+        except Exception as e_ev:
+            logger.warning(f"Portal events not recorded: {e_ev}")
+
         # Save new account if created (avoid duplicate rows for the same platform_url + username)
         if new_account:
-            existing_acct = (
-                self.db.query(AutoApplyAccount)
-                .filter(
-                    AutoApplyAccount.user_id == application.user_id,
-                    AutoApplyAccount.username == new_account.get("username", ""),
-                    AutoApplyAccount.platform_name == new_account.get("platform_name", ""),
+            existing_acct = None
+            if new_account.get("ats_platform") and new_account.get("ats_tenant"):
+                existing_acct = (
+                    self.db.query(AutoApplyAccount)
+                    .filter(AutoApplyAccount.user_id == application.user_id,
+                            AutoApplyAccount.ats_platform == new_account["ats_platform"],
+                            AutoApplyAccount.ats_tenant.ilike(new_account["ats_tenant"]))
+                    .first()
                 )
-                .first()
-            )
+            if existing_acct is None:
+                existing_acct = (
+                    self.db.query(AutoApplyAccount)
+                    .filter(
+                        AutoApplyAccount.user_id == application.user_id,
+                        AutoApplyAccount.username == new_account.get("username", ""),
+                        AutoApplyAccount.platform_name == new_account.get("platform_name", ""),
+                    )
+                    .first()
+                )
             if existing_acct:
                 # Never replace the stored password here. A "new account" for a
                 # platform we already hold an account on means a registration was
@@ -2447,6 +2542,9 @@ class AutoApplyAgent:
                     username=new_account.get("username", ""),
                     password=new_account.get("password", ""),
                     notes=new_account.get("notes", ""),
+                    ats_platform=new_account.get("ats_platform"),
+                    ats_tenant=new_account.get("ats_tenant"),
+                    status=new_account.get("status") or "registered",
                 )
                 self.db.add(account)
 

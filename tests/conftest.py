@@ -515,6 +515,19 @@ def client(db, test_user, auth_token):
 
 
 @pytest.fixture(autouse=True)
+def _no_real_portal_fetch():
+    """
+    ATS identification and consolidator resolution fetch the target page. In
+    tests that reached the real jobs.ch (job-room test, 2026-11-30). Sealed to
+    "page unavailable"; tests that need a page pass `html=` explicitly.
+    Not built on `monkeypatch` (see _no_real_linkedin_guest_api).
+    """
+    import app.services.ats_identity as ai
+    with patch.object(ai, "fetch_page", lambda url, timeout=15: (url, None)):
+        yield
+
+
+@pytest.fixture(autouse=True)
 def _no_real_notifications():
     """
     No test may send a real Telegram / WhatsApp message.

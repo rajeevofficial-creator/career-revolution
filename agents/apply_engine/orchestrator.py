@@ -422,6 +422,11 @@ async def answer_radio_groups(page, app_data, log) -> int:
     return answered
 
 
+def urlparse_netloc(url: str) -> str:
+    from urllib.parse import urlparse as _up
+    return _up(url or "").netloc
+
+
 class ApplyResult:
     def __init__(
         self,
@@ -432,6 +437,10 @@ class ApplyResult:
         new_account: Optional[Dict] = None,
         llm_refused: bool = False,
     ):
+        # Set by ApplyOrchestrator.run(): a password the portal has ACCEPTED after
+        # an automatic reset, and the per-step account/sign-in outcomes.
+        self.credential_update: Optional[Dict] = None
+        self.portal_events: List[Dict] = []
         self.success = success
         self.intervention = intervention
         self.message = message
@@ -449,6 +458,8 @@ class ApplyResult:
             "log": self.log,
             "new_account": self.new_account,
             "llm_refused": self.llm_refused,
+            "credential_update": self.credential_update,
+            "portal_events": self.portal_events,
         }
 
 
@@ -552,9 +563,14 @@ class ApplyOrchestrator(BaseAgent):
     async def run(self, page, app_data: Dict[str, Any]) -> ApplyResult:
         """Run one application; mark the result if any LLM call was refused."""
         self._llm_refused = False
+        self._credential_update = None
+        self._portal_events = []
+        self._playbook_attempts = 0
         result = await self._run(page, app_data)
         if self._llm_refused:
             result.llm_refused = True
+        result.credential_update = self._credential_update
+        result.portal_events = list(self._portal_events)
         return result
 
     async def _run(self, page, app_data: Dict[str, Any]) -> ApplyResult:
@@ -868,6 +884,148 @@ class ApplyOrchestrator(BaseAgent):
 
     # ── Auth & Email Verification handlers ────────────────────────────────────
 
+    def _event(self, app_data, event: str, outcome: str, detail: str = "", platform: str = "", tenant: str = ""):
+        ident = app_data.get("ats_identity") or {}
+        self._portal_events.append({
+            "platform": platform or ident.get("platform") or "unknown",
+            "tenant": tenant or ident.get("tenant"),
+            "event": event, "outcome": outcome, "detail": (detail or "")[:300],
+            "first_attempt": not app_data.get("has_existing_portal_account"),
+        })
+
+    async def _auth_via_playbook(self, page, app_data, log):
+        """Sign in or create the account through the platform's playbook.
+        Returns "CONTINUE" / "INTERVENTION", or None when no playbook applies."""
+        from agents.apply_engine.playbooks import playbook_for
+        pb = playbook_for(page.url, app_data.get("ats_identity"))
+        if pb is None:
+            return None
+        screen = await pb.screen(page)
+        if screen not in ("signin", "register"):
+            return None
+        self._playbook_attempts += 1
+        if self._playbook_attempts > 3:      # one sign-in, one recovery, one retry — never a loop
+            log.append(f"[{pb.platform}] account screens reached {self._playbook_attempts} times — stopping.")
+            return "INTERVENTION"
+        user = app_data.get("portal_username") or app_data.get("email") or ""
+        pw = app_data.get("portal_password") or ""
+
+        if app_data.get("has_existing_portal_account"):
+            if screen == "register":
+                await pb.go_to_sign_in(page)
+            out = await pb.sign_in(page, user, pw, log)
+            self._event(app_data, "sign_in", out.status, out.message, pb.platform)
+            if out.status == "invalid_credentials":
+                return await self._recover_password(pb, page, app_data, log, user)
+        else:
+            if screen == "signin" and not await pb.go_to_register(page):
+                log.append(f"[{pb.platform}] no create-account path on this screen — trying the saved credentials.")
+                out = await pb.sign_in(page, user, pw, log)
+                self._event(app_data, "sign_in", out.status, out.message, pb.platform)
+            else:
+                out = await pb.register(page, app_data, user, pw, log)
+                self._event(app_data, "register", out.status, out.message, pb.platform)
+                if out.status in ("ok", "needs_verification"):
+                    self._record_account(page, app_data, log, status="registered")
+                elif out.status == "account_exists":
+                    # The e-mail already has an account on this tenant that we hold no
+                    # password for. Recover access by e-mail instead of stopping.
+                    log.append(f"[{pb.platform}] an account already exists for {user} — recovering access by e-mail.")
+                    return await self._recover_password(pb, page, app_data, log, user)
+
+        if out.status in ("ok", "needs_verification"):
+            if out.status == "ok":
+                app_data["_login_ok"] = True
+            return "CONTINUE"
+        if out.status == "captcha":
+            log.append(f"[captcha] {pb.platform} requires a human CAPTCHA — automation cannot continue here.")
+            return "INTERVENTION"
+        if out.status == "locked":
+            log.append(f"[account_locked] {pb.platform} reports the account is locked: {out.message[:150]}")
+            return "INTERVENTION"
+        if out.status in ("error", "not_applicable"):
+            return None  # let the generic path try
+        log.append(f"[{pb.platform}] {out.status}: {out.message[:200]}")
+        return "INTERVENTION"
+
+    async def _recover_password(self, pb, page, app_data, log, user):
+        """Rejected password or existing account: reset it through the portal's own
+        'Forgot password' e-mail, set a new password, sign in. Fully automatic."""
+        from app.services.email_verification import EmailVerificationService
+        from agents.auto_apply_agent import _generate_password
+        from app.services.portal_links import account_login_url
+        email_user = app_data.get("email_username") or app_data.get("email")
+        email_pass = app_data.get("email_password")
+        if not (email_user and email_pass):
+            log.append("[login_failed] Password rejected and the mailbox is not configured, so it cannot be reset automatically.")
+            self._event(app_data, "reset", "no_mailbox", platform=pb.platform)
+            return "INTERVENTION"
+        login_page = page.url
+        if not await pb.request_reset(page, user, log):
+            self._event(app_data, "reset", "request_failed", platform=pb.platform)
+            log.append(f"[login_failed] {pb.platform}: could not start the password reset.")
+            return "INTERVENTION"
+        svc = EmailVerificationService(email_user, email_pass)
+        mail = await svc.poll_for_verification_action(
+            company_name=app_data.get("company") or "", platform_domain=urlparse_netloc(login_page),
+            max_wait_seconds=120, poll_interval=10, purpose="reset")
+        if not mail.get("found"):
+            self._event(app_data, "reset", "no_email", platform=pb.platform)
+            log.append(f"[login_failed] {pb.platform}: no password-reset e-mail arrived within 2 minutes.")
+            return "INTERVENTION"
+        new_pw = _generate_password()
+        await page.goto(mail["value"], wait_until="domcontentloaded", timeout=40000)
+        await page.wait_for_timeout(3000)
+        if not await pb.set_new_password(page, new_pw, log):
+            self._event(app_data, "reset", "set_failed", platform=pb.platform)
+            return "INTERVENTION"
+        # Prove the new password before anything stores it.
+        target = (app_data.get("ats_identity") or {}).get("login_url") or account_login_url(login_page)
+        await page.goto(target or login_page, wait_until="domcontentloaded", timeout=40000)
+        await page.wait_for_timeout(3000)
+        if await pb.screen(page) == "register":
+            await pb.go_to_sign_in(page)
+        out = await pb.sign_in(page, user, new_pw, log) if await pb.screen(page) == "signin" else None
+        if out is None or out.status != "ok":
+            self._event(app_data, "reset", "sign_in_after_reset_failed", platform=pb.platform)
+            log.append(f"[login_failed] {pb.platform}: the new password was set but sign-in still failed.")
+            return "INTERVENTION"
+        ident = app_data.get("ats_identity") or {}
+        self._credential_update = {"platform": pb.platform, "tenant": ident.get("tenant"), "username": user,
+                                   "password": new_pw, "verified": True,
+                                   "platform_url": target or login_page, "company": app_data.get("company")}
+        app_data["portal_password"] = new_pw
+        app_data["has_existing_portal_account"] = True
+        app_data["_login_ok"] = True
+        self._event(app_data, "reset", "ok", platform=pb.platform)
+        log.append(f"[{pb.platform}] password reset by e-mail and verified by signing in; the new password is saved.")
+        # Return to the job so the application continues.
+        if app_data.get("url"):
+            await page.goto(app_data["url"], wait_until="domcontentloaded", timeout=40000)
+        return "CONTINUE"
+
+    def _record_account(self, page, app_data, log, status: str = "registered"):
+        from urllib.parse import urlparse as _up
+        from app.services.ats_identity import identify
+        from app.services.portal_links import account_login_url
+        parsed = _up(page.url)
+        co_name = (app_data.get("company") or "").strip()
+        domain = parsed.netloc or page.url
+        here = identify(page.url, fetch=False)
+        run_ident = app_data.get("ats_identity") or {}
+        self._new_account = {
+            "platform_name": (f"{co_name} ({domain})" if co_name else domain)[:250],
+            "platform_url": run_ident.get("login_url") or account_login_url(page.url, job_url=app_data.get("url")),
+            "ats_platform": here.platform if here.known else run_ident.get("platform"),
+            "ats_tenant": here.tenant or run_ident.get("tenant"),
+            "username": app_data.get("portal_username") or app_data.get("email") or "",
+            "password": app_data.get("portal_password") or "",
+            "status": status,
+            "notes": f"Created by the {run_ident.get('platform') or 'portal'} playbook for {app_data.get('job_title', 'an application')}",
+        }
+        app_data["has_existing_portal_account"] = True
+        log.append(f"Recorded new portal account ({self._new_account['ats_platform']} / {self._new_account['ats_tenant']}).")
+
     async def _handle_auth(
         self,
         page,
@@ -877,6 +1035,13 @@ class ApplyOrchestrator(BaseAgent):
     ) -> str:
         from urllib.parse import urlparse
         log.append(f"Auth state: {analysis.state.value}")
+
+        # Structured path first on platforms with a playbook (SuccessFactors,
+        # Workday): fixed steps from their real markup, no LLM call, automatic
+        # recovery. Anything it cannot handle falls through to the generic path.
+        pb_result = await self._auth_via_playbook(page, app_data, log)
+        if pb_result is not None:
+            return pb_result
 
         # If we are on a LOGIN screen and we do NOT have a saved portal account for this domain yet,
         # check whether a "Create Account" / "Register" button is present after attempting login or upfront.
@@ -1208,9 +1373,14 @@ class ApplyOrchestrator(BaseAgent):
             except Exception:
                 page_html = None
             login_url = account_login_url(page.url, page_html, job_url=app_data.get("url"))
+            from app.services.ats_identity import identify
+            here = identify(page.url, html=page_html, fetch=False)
+            run_ident = app_data.get("ats_identity") or {}
             self._new_account = {
                 "platform_name": plat_label[:250],
                 "platform_url": login_url,
+                "ats_platform": here.platform if here.known else run_ident.get("platform"),
+                "ats_tenant": here.tenant or run_ident.get("tenant"),
                 "username": app_data.get("portal_username") or app_data.get("email") or "",
                 "password": app_data.get("portal_password") or "",
                 "notes": f"Auto-created for {app_data.get('job_title', 'Application')}",

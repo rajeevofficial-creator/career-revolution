@@ -42,6 +42,27 @@ class SystemSetting(Base):
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
 
+class PortalEvent(Base):
+    """
+    One step of one portal interaction: register / sign_in / reset / apply, with
+    its outcome, per ATS platform and tenant. The success measure for automated
+    applying is read from here: was the account created correctly the first
+    time, and was the application then submitted without a human?
+    """
+    __tablename__ = "portal_events"
+
+    id = Column(Integer, primary_key=True, index=True)
+    user_id = Column(Integer, ForeignKey("users.id"), nullable=False, index=True)
+    application_id = Column(Integer, ForeignKey("job_applications.id"), nullable=True)
+    platform = Column(String(40), nullable=False, index=True)
+    tenant = Column(String(120), nullable=True)
+    event = Column(String(30), nullable=False)        # register | sign_in | reset | apply
+    outcome = Column(String(40), nullable=False)      # ok | needs_verification | invalid_credentials | captcha | ...
+    first_attempt = Column(Boolean, default=False)
+    detail = Column(String(300), nullable=True)
+    created_at = Column(DateTime, default=datetime.utcnow, index=True)
+
+
 class NotificationLog(Base):
     """
     One row per alert already sent, keyed by what the alert is ABOUT.
@@ -703,6 +724,14 @@ class AutoApplyAccount(Base):
     username = Column(String(255), nullable=True)          # The account username/email used
     password = Column(String(255), nullable=True)          # Plaintext — user's own record
     notes = Column(Text, nullable=True)                    # e.g. "Account created during Easy Apply"
+    # The account's real identity: one account per ATS tenant
+    # (app/services/ats_identity.py). EY and Endress+Hauser share a
+    # SuccessFactors host but are different tenants with different accounts.
+    ats_platform = Column(String(40), nullable=True)
+    ats_tenant = Column(String(120), nullable=True)
+    # none -> registered -> verified -> active; login_failed; reset
+    status = Column(String(30), nullable=True)
+    last_login_ok_at = Column(DateTime, nullable=True)
 
     created_at = Column(DateTime, default=datetime.utcnow)
 
@@ -1221,6 +1250,14 @@ if DATABASE_URL.startswith("sqlite") and not os.getenv("SKIP_AUTO_MIGRATE"):
             print("INFO: Added missing database column: users.is_admin")
         except sqlite3.OperationalError:
             pass
+
+        for col, col_type in (("ats_platform", "VARCHAR(40)"), ("ats_tenant", "VARCHAR(120)"),
+                              ("status", "VARCHAR(30)"), ("last_login_ok_at", "DATETIME")):
+            try:
+                cursor.execute(f"ALTER TABLE auto_apply_accounts ADD COLUMN {col} {col_type}")
+                print(f"INFO: Added missing database column: auto_apply_accounts.{col}")
+            except sqlite3.OperationalError:
+                pass
 
         for col in ("gender", "salutation", "data_retention"):
             try:

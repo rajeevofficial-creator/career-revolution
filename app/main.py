@@ -5359,6 +5359,57 @@ async def save_auto_apply_settings(
     )
 
 
+@app.get("/auto-apply/portal-metrics")
+async def get_portal_metrics(
+    days: int = Query(30, ge=1, le=365),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    """
+    How well automated applying works, per ATS platform (portal_events).
+
+    The success measure: was the account created correctly the FIRST time, and
+    was the application then submitted without a human? A platform that needs
+    work shows up here as a low rate with its most common failure.
+    """
+    from collections import Counter, defaultdict
+    from app.models.database import PortalEvent
+    since = datetime.utcnow() - timedelta(days=days)
+    rows = (db.query(PortalEvent)
+            .filter(PortalEvent.user_id == current_user.id, PortalEvent.created_at >= since).all())
+    by = defaultdict(lambda: {"register": Counter(), "sign_in": Counter(), "reset": Counter(), "apply": Counter()})
+    for r in rows:
+        if r.event in ("register", "sign_in", "reset", "apply"):
+            by[r.platform][r.event][r.outcome] += 1
+
+    def rate(ok, total):
+        return round(100 * ok / total) if total else None
+
+    out = []
+    for platform, ev in sorted(by.items()):
+        reg_total = sum(ev["register"].values())
+        reg_ok = ev["register"]["ok"] + ev["register"]["needs_verification"]
+        si_total = sum(ev["sign_in"].values())
+        ap_total = sum(ev["apply"].values())
+        failures = Counter()
+        for k in ("register", "sign_in", "reset", "apply"):
+            for outcome, n in ev[k].items():
+                if outcome not in ("ok", "needs_verification", "applied"):
+                    failures[f"{k}:{outcome}"] += n
+        out.append({
+            "platform": platform,
+            "accounts_created_first_time_pct": rate(reg_ok, reg_total),
+            "registrations": reg_total,
+            "sign_in_success_pct": rate(ev["sign_in"]["ok"], si_total),
+            "sign_ins": si_total,
+            "automatic_resets": dict(ev["reset"]),
+            "applications_submitted_pct": rate(ev["apply"]["applied"], ap_total),
+            "applications": ap_total,
+            "top_failures": failures.most_common(3),
+        })
+    return {"days": days, "platforms": out}
+
+
 @app.get("/auto-apply/accounts", response_model=List[AutoApplyAccountResponse])
 async def get_auto_apply_accounts(
     current_user: User = Depends(get_current_user),

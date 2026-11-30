@@ -162,9 +162,38 @@ class EmailVerificationService:
         toks = [t for t in n.split() if t not in stop and not re.fullmatch(r"ch\d*", t)]
         return " ".join(toks[:2]).strip()
 
+    def _extract_reset_link(self, subject: str, from_addr: str, plain_body: str, html_body: str,
+                            company_name: str = "", platform_domain: str = "") -> Optional[dict]:
+        """The password-reset link in a reset mail from THIS employer/platform —
+        the only mail type the verification reader refuses, and the only one
+        the automatic password recovery wants."""
+        subj_low = (subject or "").lower()
+        from_low = (from_addr or "").lower()
+        text = f"{subject}\n{plain_body}\n{html_body}"
+        if not any(k in subj_low or k in text.lower()[:600] for k in
+                   ("reset your password", "password reset", "reset password", "forgot your password",
+                    "passwort zurücksetzen", "passwort vergessen", "réinitialiser")):
+            return None
+        core = self.company_core(company_name)
+        head = f"{from_low}\n{subj_low}"
+        dom_root = (platform_domain or "").lower().split(".")[0]
+        named = (core and (core in head or core in text.lower()[:1500])) or \
+            (dom_root and len(dom_root) >= 4 and dom_root not in ("career2", "career5", "careers", "jobs", "www")
+             and dom_root in (from_low + text.lower()[:3000]))
+        if not named:
+            return None
+        for raw_u in re.findall(r'https?://[^\s"\'<>)\]]+', text):
+            u = raw_u.rstrip(".,;:").replace("&amp;", "&")
+            ul = u.lower()
+            if any(t in ul for t in ("logo", "servlet/?companyid", ".png", ".jpg", "unsubscribe", "privacy")):
+                continue
+            if any(t in ul for t in ("passwordreset", "resetpassword", "reset", "token", "pwd", "password")) and len(u) > 28:
+                return {"found": True, "type": "link", "value": u, "subject": subject, "from": from_addr}
+        return None
+
     def _extract_verification_from_email(
         self, subject: str, from_addr: str, plain_body: str, html_body: str,
-        company_name: str = "", platform_domain: str = ""
+        company_name: str = "", platform_domain: str = "", purpose: str = "verify"
     ) -> Optional[dict]:
         """
         Inspect an email's subject, sender, plain body, and HTML body to extract either:
@@ -208,6 +237,8 @@ class EmailVerificationService:
         co_clean = (company_name or "").strip().lower()
         dom_clean = (platform_domain or "").strip().lower()
 
+        if purpose == "reset":
+            return self._extract_reset_link(subject, from_addr, plain_body, html_body, company_name, platform_domain)
         # A password-reset mail is never an account verification. Opening one
         # (as happened: a Lonza reset link during a Swiss Re application) acts
         # on another employer's account.
@@ -292,6 +323,7 @@ class EmailVerificationService:
         window_minutes: int = 15,
         max_wait_seconds: int = 45,
         poll_interval: int = 7,
+        purpose: str = "verify",
     ) -> dict:
         """
         Poll the user's IMAP inbox for a newly arrived portal registration verification link
@@ -376,6 +408,7 @@ class EmailVerificationService:
                         html_body=html_body,
                         company_name=company_name,
                         platform_domain=platform_domain,
+                        purpose=purpose,
                     )
                     if extracted:
                         return extracted

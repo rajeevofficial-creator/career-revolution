@@ -352,6 +352,17 @@ class FormFiller(BaseAgent):
             if not visible:
                 return False
 
+            # Bot traps are never filled (Workday's 'beecatcher'): a value there
+            # silently marks the session as a bot.
+            try:
+                from agents.apply_engine.playbooks.base import is_honeypot
+                hp_attrs = await element.evaluate("e => [e.name, e.id, e.getAttribute('data-automation-id'), e.getAttribute('autocomplete')]")
+                if is_honeypot(*hp_attrs):
+                    log.append(f"  [{el_id}] skipped a honeypot field ({hp_attrs[2] or hp_attrs[0] or hp_attrs[1]})")
+                    return False
+            except Exception:
+                pass
+
             # ── Profile authority over the model (§0.13) ─────────────────────
             # The LLM sees the profile but can still infer ("Mr, so Male").
             # For personal-fact questions the profile decides, in code.

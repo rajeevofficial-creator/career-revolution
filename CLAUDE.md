@@ -416,6 +416,39 @@ Rules, in `app/services/portal_answers.py`:
 - **Passwords never reach the stored log.** A listener on
   `JobApplication.auto_apply_log` masks them on every write.
 
+### 0.14 Know the portal: platform, tenant, playbook
+
+Automated applying succeeds when the account is created correctly the **first
+time** and the application is then submitted without a human. Most target
+employers run SAP SuccessFactors or Workday, whose account screens are identical
+on every tenant — so they are driven by a structured playbook, not rediscovered
+by the LLM on every page.
+
+1. **Resolve the target before any browser.** `app/services/application_target.py`:
+   a consolidator (jobs.ch, job-room.ch, recruiters) is a *listing*. job-room and
+   jobs.ch resolve via their APIs; any other listing via its outbound link to a
+   known ATS. No link → stop with `[consolidator_unresolved]`; a listing page is
+   never filled as if it were an application form.
+2. **Identify platform + tenant.** `app/services/ats_identity.py`: host rules,
+   then page fingerprints for career sites on the employer's own domain
+   (careers.ey.com is SuccessFactors tenant `EYHRISPRD1`). Host-only detection
+   had labelled every SuccessFactors employer GENERIC.
+3. **An account is per tenant.** `AutoApplyAccount.ats_platform/ats_tenant` are
+   its identity; lookup is by tenant first, company label only as fallback.
+4. **Playbooks** (`agents/apply_engine/playbooks/`): sign in with the saved
+   account, or create it; a rejected password or an "account already exists" is
+   recovered automatically through the portal's own reset e-mail; the new
+   password is stored **only after signing in with it**. CAPTCHA stops (never
+   bypassed). At most 3 passes over account screens per run.
+5. **Honeypots are never filled** (Workday `beecatcher`), by playbooks or the
+   generic filler.
+6. **Every step is measured.** `PortalEvent` rows; `GET /auto-apply/portal-metrics`
+   reports first-time account success, sign-in success, resets and submissions
+   per platform, with the top failures. A platform below target shows up there.
+
+Platforms without a playbook use the generic orchestrator path. Add a platform
+by adding its identity rules and a playbook — never a `"x" in page.url` branch.
+
 ---
 
 ## 1. Overview
