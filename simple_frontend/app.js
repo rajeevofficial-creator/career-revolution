@@ -7965,7 +7965,7 @@ function renderMarketIntelligenceReport(report) {
                     </a>
                     ${tierBadge}
                 </td>
-                <td>${escapeHtml(j.company || 'Unknown')}</td>
+                <td>${escapeHtml(j.company || '—')}</td>
                 <td><small>${escapeHtml(j.location || 'Switzerland')}</small></td>
                 <td>${sigs}</td>
                 <td class="text-end">${scoreBadge}</td>

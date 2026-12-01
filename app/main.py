@@ -416,7 +416,8 @@ async def _job_room_fast_lane_once(db) -> None:
 
 async def _job_room_fast_lane_sync_loop():
     """
-    30-Minute Early-Access Fast-Lane Scheduler for SECO / RAV Job-Room (`job-room.ch`).
+    Early-Access Fast-Lane Scheduler for SECO / RAV Job-Room (`job-room.ch`), every
+    JOB_ROOM_FAST_LANE_MINUTES (app/config.py, default 60).
     Downloads newly posted Swiss Job-Room vacancies every 30 minutes, persists them into
     `JobOpportunity` via the same Stage-1/Stage-2/Stage-4 `JobFinderAgent` pipeline,
     and aligns them against active users so they surface with the `🏛️ RAV Pre-Access` badge.
@@ -426,6 +427,7 @@ async def _job_room_fast_lane_sync_loop():
     from app.services.ingestion_service import IngestionService
     from app.services.posting_capture import DATE_EXACT, DATE_ESTIMATED
 
+    from app.config import JOB_ROOM_FAST_LANE_MINUTES
     await asyncio.sleep(25)
     while True:
         try:
@@ -434,7 +436,7 @@ async def _job_room_fast_lane_sync_loop():
             await run_isolated(_job_room_fast_lane_once)
         except Exception as e:
             logger.debug(f"[Job-Room 30m Fast-Lane] Check skipped: {e}")
-        await asyncio.sleep(1800)  # Run every 30 minutes (1800 seconds)
+        await asyncio.sleep(max(5, JOB_ROOM_FAST_LANE_MINUTES) * 60)  # app/config.py; default hourly
 
 
 async def _social_scheduled_publishing_loop():

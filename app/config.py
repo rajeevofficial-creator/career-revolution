@@ -161,3 +161,9 @@ HEURISTIC_WEIGHTS = {
     # matched the discipline, landed in the unscaled band and scored 97.
     "DISCIPLINE_ONLY_FACTOR": 0.75,
 }
+# How often the job-room.ch fast lane pulls newly published vacancies and aligns
+# them to every user. job-room publishes Swiss vacancies (RAV early access)
+# before most other portals, so this is the speed lever for responding first.
+# The sync and the alignment run off the server's event loop
+# (app/services/isolated.py), so the interval is purely a business choice.
+JOB_ROOM_FAST_LANE_MINUTES = int(os.getenv("JOB_ROOM_FAST_LANE_MINUTES", "60"))

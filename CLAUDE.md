@@ -879,8 +879,54 @@ Authenticated LinkedIn job sourcing plus profile optimization.
   waits (≤ 20 s) for the page to leave `/login` or show an error, and an
   unrecognised outcome is saved as a screenshot plus the page's message under
   `uploads/<user>/linkedin/` — never the git-tracked `scratch/` folder (§0.11).
-* **Known gap**: card extraction is selector-fragile; verify against live LinkedIn when
-  fetches return unexpectedly few jobs or empty locations.
+* **Capture is tiered, measured and escalated** (`app/services/linkedin_capture.py`).
+  LinkedIn changes its markup without notice, so no single method is trusted.
+  Each field comes from the first tier that yields it, and the tier is stored per
+  job (`linkedin_jobs.capture_provenance`):
+
+  | Tier | Source | Breaks when |
+  |---|---|---|
+  | 1 `selector` | known class names | LinkedIn renames classes |
+  | 2 `structure` | the card's reading order (title, company, location); the card is the largest ancestor holding only one job | the card's text order changes |
+  | 3 `slug` | the public URL `…-at-<company>-<id>` | the URL drops the slug |
+  | 4 `guest_page` | the public job page, already fetched for liveness | rate-limited (HTTP 429) — tier 4 stops for the run on the first 429 |
+
+  Every fetch measures itself (`CaptureStats`, stored as
+  `linkedin_sessions.capture_health`, shown in `GET /linkedin/status`) and
+  `assess_capture_health()` escalates — each issue clears on a healthy fetch:
+
+  | Code | Severity | Raised when |
+  |---|---|---|
+  | `linkedin_capture_failed` | critical | the page showed job links but no card could be read |
+  | `linkedin_capture_degraded` | warning | a field is missing on > 20% of cards after every tier |
+  | `linkedin_layout_changed` | warning | no card matched the known layout and tier 1 read nothing — running on fallbacks, before they fail too |
+
+  A line is metadata if it *contains* a metadata word anywhere
+  (`looks_like_card_metadata`: "Promoted by hirer · …", "12 applicants"), not
+  only if it equals one — live, "Promoted by hirer · No response insights
+  available yet" was stored as two jobs' location. The selector tier's location
+  is checked the same way, and a stored metadata location is replaced on the next
+  fetch.
+  Fewer than 3 cards are not judged (too noisy). Add a tier by extending
+  `resolve_card_fields`; never a one-off `if` in the extractor.
+* **A card's company comes from its reading order when selectors fail.** LinkedIn
+  changed its card markup in Nov 2026 and every job since stored company
+  "Unknown". `company_and_location_from_card_lines()` reads the card's text in
+  order (title, company, location, metadata), skipping the repeated title and
+  multilingual metadata phrases (`_CARD_META`, whole words — "Chicago" is not
+  "ago"). The guest posting page, already fetched for liveness, supplies the
+  company too (§0.5). An unread employer is stored empty, never "Unknown", and a
+  later fetch fills it on both `linkedin_jobs` and the `JobOpportunity` copy. Cards
+  without a readable company are saved to `uploads/<user>/linkedin/cards_without_company.html`
+  as evidence for the next markup change.
+* **The extractor is JavaScript inside a Python string — test it in a browser.**
+  In the non-raw Python string a JavaScript newline must be written `\\n`; a single
+  `\n` reached Chromium as a raw line break and broke every fetch with a
+  SyntaxError no Python test could see.
+  `test_the_card_extractor_runs_in_a_browser_and_reads_the_company` runs it in
+  Chromium on a card in the current shape.
+* **Known gap**: LinkedIn's guest API rate-limits (HTTP 429) under repeated
+  calls, so it cannot be the primary source of company names.
 
 ---
 
@@ -979,6 +1025,11 @@ venv\Scripts\python.exe run.py
   8010 is free, logging to `autostart_server.log`. To restart, stop the listening
   process and let the watchdog relaunch it with the code on disk; a second
   `run.py` started by hand fails to bind while the watchdog's copy answers.
+* **job-room runs hourly** (`JOB_ROOM_FAST_LANE_MINUTES`, `app/config.py`, env
+  override). job-room publishes Swiss vacancies before most portals, so this is
+  the speed lever; it was 30 minutes. The interval is a business choice only —
+  the earlier freeze came from running the work on the event loop, not from
+  its frequency.
 * **Heavy work never runs on the server's event loop.** `app/services/isolated.run_isolated(work)`
   gives `work(db)` its own loop, thread and DB session. The job-room fast lane
   re-aligned every user's matches on the loop 25 s after each start and every
@@ -1705,7 +1756,8 @@ The table lists the main suites:
 | `test_hidden_widgets.py` | 18 | Native controls behind styled widgets; questions labelled in a preceding row; a gender group identified by its options; each education row on its own ISCED level; a confirmation toast is success |
 | `test_settings_ownership.py` | 12 | Gender/salutation saved to the profile; no password in the settings payload; reveal only with consent, withdrawable; portal passwords encrypted at rest; LinkedIn and e-mail passwords verified when stored; no personal fact is a default |
 | `test_event_loop_isolation.py` | 2 | The server loop keeps answering during isolated CPU-heavy work; no background loop runs alignment, a crawl or LinkedIn inline |
-| `test_linkedin_flow.py` | 16 | LinkedIn scheduled daily; stale and failed sessions on the banner; rejected credentials never retried; unchanged credentials keep the session; evidence never in scratch/ |
+| `test_linkedin_capture.py` | 10 | Tiered capture with provenance; critical/degraded/layout-changed escalation and self-clearing; extraction records its tiers in a browser |
+| `test_linkedin_flow.py` | 21 | LinkedIn scheduled daily; stale and failed sessions on the banner; rejected credentials never retried; unchanged credentials keep the session; evidence never in scratch/ |
 | `test_letter_language.py` | 8 | Letter salutation, labels and date in the letter's language; DSGVO grounded by GDPR, revDSG not; orchestrator run state outside run() |
 | `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
 

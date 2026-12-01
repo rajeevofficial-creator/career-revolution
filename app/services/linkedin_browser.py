@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy.orm import Session
 
 from app.models.database import LinkedInSession, LinkedInJob
+from app.services.linkedin_capture import CaptureStats, assess_capture_health, resolve_card_fields
 from app.utils.security import encrypt_value, decrypt_value
 
 logger = logging.getLogger(__name__)
@@ -219,6 +220,62 @@ async def _first_present(page, selectors):
     return None
 
 
+#: Card lines that are LinkedIn metadata, never a company or a location.
+#: Multilingual, as data (§0.1).
+_CARD_META = re.compile(
+    r"(?i)^(promoted|gesponsert|sponsorisé|sponsorizzato|easy apply|einfach bewerben|candidature simplifiée|"
+    r"viewed|angesehen|vu|applied|beworben|actively recruiting|aktiv auf der suche|be an early applicant|"
+    r"\d+\s*(applicants?|bewerbungen|candidatures)|.*\b(ago|vor)\b.*|\d+\s*(min|h|d|w|mo)\b.*|"
+    r"(with|mit) verification|.*\bverified\b.*|your profile matches.*|.*school alum.*|.*connections? work here.*|"
+    r"\d+\s*(alumni|connection).*|reposted.*|neu veröffentlicht.*|response insights.*|top applicant.*|"
+    r"on-site|hybrid|remote|vor ort|homeoffice|teletravail|télétravail)$")
+
+
+#: Words that make a whole card line metadata wherever they appear in it.
+#: Live 2026-12-01: "Promoted by hirer · No response insights available yet" was
+#: stored as a job's location, because only a bare "Promoted" line was matched.
+_CARD_META_WORDS = re.compile(
+    r"(?i)(?<![a-zäöüéèàç])(promoted|gesponsert|sponsoris\w*|response insights|responses managed|"
+    r"applicants?|bewerbungen|candidatures|easy apply|einfach bewerben|viewed|angesehen|alumni|"
+    r"connections?|kontakte|verification|verifiziert|actively recruiting|aktiv|top applicant|"
+    r"managed off linkedin|reposted|neu veröffentlicht)(?![a-zäöüéèàç])")
+
+
+def looks_like_card_metadata(line: str) -> bool:
+    line = " ".join(str(line or "").split())
+    return bool(line) and (bool(_CARD_META.match(line)) or bool(_CARD_META_WORDS.search(line)))
+
+
+def company_and_location_from_card_lines(lines, title: str):
+    """
+    (company, location) from a job card's visible text, in reading order:
+    title, company, location, then metadata.
+
+    LinkedIn changed its card markup in November 2026; every job captured since
+    stored company "Unknown" because no class selector matched. Reading order is
+    the one thing every layout shares. A line repeating the title (LinkedIn
+    renders it twice, once for screen readers) or a metadata phrase is skipped.
+    Returns ("", "") rather than guessing.
+    """
+    t = (title or "").strip().lower()
+    cleaned = []
+    for raw in lines or []:
+        line = " ".join(str(raw).split())
+        low = line.lower()
+        if not line or len(line) > 120:
+            continue
+        if t and (low == t or low.startswith(t) or t.startswith(low)):
+            continue
+        if looks_like_card_metadata(line):
+            continue
+        if cleaned and cleaned[-1].lower() == low:
+            continue
+        cleaned.append(line)
+    company = cleaned[0] if cleaned else ""
+    location = cleaned[1] if len(cleaned) > 1 else ""
+    return company, location
+
+
 def _evidence_path(user_id: int, name: str) -> str:
     """Private, per-user location for login evidence (§0.11/§0.12). It used to be
     the git-tracked scratch/ folder: a picture of a sign-in page, in the repo."""
@@ -319,6 +376,25 @@ class LinkedInBrowserService:
             self._record_session_state(db, user_id, "login_failed", msg)
         return ok, msg
 
+    def _report_capture_health(self, db: Session, row) -> None:
+        """Measure this fetch's capture and put a degradation on the banner (§0.8).
+        A diagnostic never breaks the fetch it describes."""
+        stats = getattr(self, "_capture_stats", None)
+        if stats is None:
+            return
+        try:
+            from app.services.system_issues import raise_issue, resolve_issue
+            to_raise, to_resolve = assess_capture_health(stats)
+            for code, severity, title, detail in to_raise:
+                raise_issue(db, code, title, detail[:480], severity=severity)
+            for code in to_resolve:
+                resolve_issue(db, code)
+            row.capture_health = json.dumps({**stats.as_dict(), "checked_at": datetime.utcnow().isoformat(),
+                                             "issues": [c for c, *_ in to_raise]})
+            db.commit()
+        except Exception as e:
+            logger.warning(f"[LinkedIn] capture health not recorded: {e}")
+
     def session_status(self, db: Session, user_id: int) -> Dict:
         """
         Return connection status for the frontend.
@@ -336,7 +412,12 @@ class LinkedInBrowserService:
             and row.linkedin_pw_enc is not None
         )
 
+        try:
+            capture_health = json.loads(row.capture_health) if row and getattr(row, "capture_health", None) else None
+        except Exception:
+            capture_health = None
         base = {
+            "capture_health": capture_health,
             "has_credentials": has_credentials,
             "session_state": getattr(row, "session_state", None) if row else None,
             "session_message": getattr(row, "session_message", None) if row else None,
@@ -672,6 +753,8 @@ class LinkedInBrowserService:
         time_window: "r86400" (Past 24h Fast-Lane) | "r604800" (Past 7 Days)
         Returns (success, message, new_jobs_count).
         """
+        self._current_user_id = user_id   # for evidence written during extraction
+        self._capture_stats = CaptureStats()
         row = db.query(LinkedInSession).filter(LinkedInSession.user_id == user_id).first()
 
         has_credentials = bool(row and row.linkedin_email_enc and row.linkedin_pw_enc)
@@ -822,6 +905,7 @@ class LinkedInBrowserService:
             new_count = self._save_jobs(db, user_id, jobs_data, fetch_source)
             row.last_fetch_at = datetime.utcnow()
             db.commit()
+            self._report_capture_health(db, row)
 
             # Align the fetched jobs to the user's profile. Fetching without
             # scoring left the LinkedIn tab as an unranked arrival-order list.
@@ -1056,6 +1140,7 @@ class LinkedInBrowserService:
         import re
         seen_ids: set = set()
         jobs: List[Dict] = []
+        missing_samples: List[str] = []
 
         # On the public (logged-out) layout the result list is a fixed page of
         # ~10 jobs and scrolling triggers LinkedIn's "sign in to see more"
@@ -1102,7 +1187,25 @@ class LinkedInBrowserService:
                             if (!m || seen.has(m[1])) return false;
                             seen.add(m[1]);
                             return true;
-                        }).map(a => a.closest('li') || a.parentElement || a);
+                        }).map(a => {
+                            // The card is the LARGEST ancestor that still holds only
+                            // this one job. LinkedIn's 2026 layout has no <li> or data
+                            // attributes (obfuscated classes only); the link's parent
+                            // was just the title paragraph, so the company was lost.
+                            const idOf = el => { const m = (el.href || '').match(/\\/jobs\\/view\\/(?:[^/?]*-)?(\\d+)/); return m ? m[1] : null; };
+                            const mine = idOf(a);
+                            let card = a.closest('li') || a;
+                            if (!a.closest('li')) {
+                                let node = a.parentElement, depth = 0;
+                                while (node && node !== document.body && depth++ < 6) {
+                                    const ids = new Set(Array.from(node.querySelectorAll("a[href*='/jobs/view/']")).map(idOf).filter(Boolean));
+                                    if (ids.size > 1 || (ids.size === 1 && !ids.has(mine))) break;
+                                    card = node;
+                                    node = node.parentElement;
+                                }
+                            }
+                            return card;
+                        });
                     }
 
                     return elements.map(card => {
@@ -1172,6 +1275,12 @@ class LinkedInBrowserService:
                             // which is present on both layouts.
                             title: domTitle || slugTitle,
                             company: domCompany || slugCompany,
+                            // Each tier's own answer, so the caller can record
+                            // which one supplied the field (capture provenance).
+                            companySel: domCompany,
+                            companySlug: slugCompany,
+                            titleSel: domTitle,
+                            matchedKnownCard: !!card.matches && card.matches('[data-occludable-job-id], .job-card-container, .job-card-list__entity-lockup, div[data-job-id], ul.jobs-search__results-list > li, li.jobs-search-results__list-item, div.base-search-card'),
                             location: locationEl
                                 ? locationEl.innerText.trim().split('\\n')[0].trim()
                                 : '',
@@ -1181,10 +1290,23 @@ class LinkedInBrowserService:
                                 ? insightEl.innerText.trim().substring(0, 120)
                                 : '',
                             posted: timeEl ? timeEl.innerText.trim() : '',
+                            // Reading-order text of the card: title, company,
+                            // location, metadata. Used when no selector matches.
+                            lines: (card.innerText || '').split('\\n')
+                                .map(x => x.trim()).filter(Boolean).slice(0, 14),
+                            html: (card.outerHTML || '').slice(0, 4000),
                         };
                     });
                 }"""
             )
+
+            try:
+                links_now = await page.evaluate('() => document.querySelectorAll(\'a[href*="/jobs/view/"]\').length')
+                stats = getattr(self, "_capture_stats", None)
+                if stats is not None:
+                    stats.links_seen = max(stats.links_seen, int(links_now or 0))
+            except Exception:
+                pass
 
             for rc in raw_cards:
                 if len(jobs) >= max_jobs:
@@ -1197,11 +1319,24 @@ class LinkedInBrowserService:
                 if not job_id or not rc.get("title") or job_id in seen_ids or rc.get("isClosed"):
                     continue
                 seen_ids.add(job_id)
+                # Tiered capture (app/services/linkedin_capture.py): each field
+                # from the first tier that yields it, and the tier recorded.
+                company, location, provenance = resolve_card_fields(
+                    rc, company_and_location_from_card_lines, looks_like_card_metadata)
+                stats = getattr(self, "_capture_stats", None)
+                if stats is not None:
+                    stats.record(provenance)
+                    if rc.get("matchedKnownCard"):
+                        stats.known_layout_cards += 1
+                if not company and len(missing_samples) < 3:
+                    missing_samples.append(rc.get("html") or "")
                 jobs.append({
                     "linkedin_job_id": job_id,
                     "title": rc["title"][:500],
-                    "company": (rc.get("company") or "Unknown")[:255],
-                    "location": rc.get("location", "")[:255],
+                    # No employer found is empty, never a placeholder like "Unknown" (§5 invariant 6).
+                    "company": company[:255],     # "" when unread; the column is NOT NULL
+                    "location": location[:255],
+                    "provenance": provenance,
                     "job_url": f"https://www.linkedin.com/jobs/view/{job_id}/",
                     "easy_apply": rc.get("easyApply", False),
                     "posted_at_text": rc.get("posted", "")[:100],
@@ -1211,6 +1346,19 @@ class LinkedInBrowserService:
             if len(jobs) >= max_jobs:
                 break
 
+        if missing_samples:
+            # Evidence for the next markup change: a few raw cards whose company
+            # could not be read, in the user's private folder (§0.12).
+            try:
+                uid = getattr(self, "_current_user_id", None) or 0
+                ev_path = _evidence_path(uid, "cards_without_company.html")
+                with open(ev_path, "w", encoding="utf-8") as fh:
+                    fh.write("<hr>".join(missing_samples))
+                stats = getattr(self, "_capture_stats", None)
+                if stats is not None:
+                    stats.evidence = "uploads/<user>/linkedin/cards_without_company.html"
+            except Exception:
+                pass
         logger.info(f"[LinkedIn] Extracted {len(jobs)} job cards")
         return jobs
 
@@ -1238,6 +1386,8 @@ class LinkedInBrowserService:
                 "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
             }
             r = requests.get(guest_url, headers=headers, timeout=6)
+            if r.status_code == 429:
+                return {"is_live": True, "closed_reason": None, "description": None, "rate_limited": True}
             if r.status_code in (404, 410, 451):
                 return {
                     "is_live": False,
@@ -1284,10 +1434,15 @@ class LinkedInBrowserService:
                     if desc_el
                     else soup.get_text(separator="\n").strip()
                 )
+                # The same response names the employer (§0.5: capture at the source).
+                org_el = (soup.select_one("a.topcard__org-name-link")
+                          or soup.select_one(".topcard__flavor a")
+                          or soup.select_one("span.topcard__flavor"))
                 return {
                     "is_live": True,
                     "closed_reason": None,
                     "description": desc_text[:8000] if (desc_text and len(desc_text) > 150) else None,
+                    "company": (org_el.get_text(" ", strip=True)[:255] if org_el else None),
                 }
         except Exception as e:
             logger.debug(f"[LinkedIn] Fast Guest JD inspection skipped for {job_id}: {e}")
@@ -1406,8 +1561,9 @@ class LinkedInBrowserService:
                 continue
 
             job_url = j.get("job_url") or f"https://www.linkedin.com/jobs/view/{jid}/"
-            company = j.get("company") or "Unknown"
-            location = j.get("location") or "Switzerland"
+            # Never a placeholder employer or a hardcoded country (§0.1, §5 invariant 6).
+            company = (j.get("company") or "").strip()
+            location = (j.get("location") or "").strip()
 
             existing = db.query(LinkedInJob).filter(
                 LinkedInJob.user_id == user_id,
@@ -1418,13 +1574,23 @@ class LinkedInBrowserService:
             is_live_verified = True
             closed_reason = None
 
-            # Inspect up to 40 jobs per fetch via fast Guest API to vet liveness AND enrich full JD text
-            if idx < 40:
+            # Inspect up to 40 jobs per fetch via fast Guest API to vet liveness AND enrich full JD text.
+            # Tier 4 of capture: stops for the rest of the run once LinkedIn rate-limits it.
+            stats = getattr(self, "_capture_stats", None)
+            limited = bool(stats and stats.guest_rate_limited)
+            if idx < 40 and not limited:
                 info = self._inspect_guest_posting_fast(jid)
+                if info.get("rate_limited") and stats is not None:
+                    stats.guest_rate_limited = True
                 is_live_verified = info.get("is_live", True)
                 closed_reason = info.get("closed_reason")
                 if info.get("description") and (not desc_snippet or len(desc_snippet) < 150):
                     desc_snippet = info["description"]
+                if not company and info.get("company"):
+                    company = info["company"]
+                    j.setdefault("provenance", {})["company"] = "guest_page"
+                    if stats is not None:
+                        stats.filled_later("company")
 
             if not is_live_verified:
                 retired_during_save += 1
@@ -1440,6 +1606,12 @@ class LinkedInBrowserService:
 
             if existing:
                 existing.is_live = True
+                # Fill an employer that an earlier layout change left unread.
+                if company and (not existing.company or existing.company.strip().lower() == "unknown"):
+                    existing.company = company
+                if location and (not (existing.location or "").strip()
+                                 or looks_like_card_metadata(existing.location)):
+                    existing.location = location
                 existing.easy_apply = j.get("easy_apply", False)
                 existing.network_overlap = j.get("network_overlap", "")
                 if j.get("posted_at_text"):
@@ -1460,6 +1632,7 @@ class LinkedInBrowserService:
                     posted_at_text=j.get("posted_at_text", ""),
                     fetch_source=fetch_source,
                     is_live=True,
+                    capture_provenance=json.dumps(j.get("provenance") or {}),
                 ))
                 new_count += 1
 
@@ -1493,6 +1666,9 @@ class LinkedInBrowserService:
                 opp.liveness_checked_at = now
                 if desc_snippet and (not opp.description or len(opp.description) < 150):
                     opp.description = desc_snippet
+                # The catalogue copy gets the employer once it is known too.
+                if company and (not opp.company or opp.company.strip().lower() == "unknown"):
+                    opp.company = company
 
         if retired_during_save:
             logger.info(f"[LinkedIn] Filtered out {retired_during_save} closed/expired postings during _save_jobs")

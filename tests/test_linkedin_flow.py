@@ -157,3 +157,91 @@ def test_the_session_cookie_is_the_evidence_of_a_sign_in():
         async def cookies(self, *a): return self._c
     assert asyncio.run(_has_session_cookie(Ctx([{"name": "li_at", "value": "x"}])))
     assert not asyncio.run(_has_session_cookie(Ctx([{"name": "bcookie", "value": "x"}])))
+
+
+# ── Company on LinkedIn cards (every job since Nov 2026 stored "Unknown") ─────
+
+def test_company_comes_from_the_cards_reading_order():
+    from app.services.linkedin_browser import company_and_location_from_card_lines
+    lines = ["Head Global IT", "Head Global IT with verification", "Aebi Schmidt Group",
+             "Frauenfeld, Thurgau, Switzerland (Hybrid)", "Promoted", "Easy Apply"]
+    assert company_and_location_from_card_lines(lines, "Head Global IT") == \
+        ("Aebi Schmidt Group", "Frauenfeld, Thurgau, Switzerland (Hybrid)")
+
+
+def test_metadata_is_never_read_as_a_company():
+    from app.services.linkedin_browser import company_and_location_from_card_lines
+    lines = ["Head of IT Strategy & PMO", "Gesponsert", "Vor 3 Tagen", "Einfach bewerben"]
+    assert company_and_location_from_card_lines(lines, "Head of IT Strategy & PMO") == ("", "")
+
+
+def test_an_unread_company_is_empty_not_a_placeholder():
+    import pathlib
+    src = (pathlib.Path(__file__).parent.parent / "app" / "services" / "linkedin_browser.py").read_text(encoding="utf-8")
+    assert 'or "Unknown"' not in src and "or 'Unknown'" not in src
+    assert 'or "Switzerland"' not in src, "a hardcoded country as the default location"
+
+
+def test_place_and_company_names_containing_ago_or_vor_are_kept():
+    """Word boundaries: 'Chicago' and 'Vorarlberg' are not 'ago' / 'vor'."""
+    from app.services.linkedin_browser import company_and_location_from_card_lines
+    assert company_and_location_from_card_lines(["CTO", "Chicago Trading Co", "Vorarlberg, Austria"], "CTO") == \
+        ("Chicago Trading Co", "Vorarlberg, Austria")
+
+
+async def test_the_card_extractor_runs_in_a_browser_and_reads_the_company():
+    """The extractor is JavaScript inside a Python string: an escaping slip broke
+    it with a SyntaxError that no unit test of the Python could see. Run it on a
+    card shaped like LinkedIn's current markup (no known company class)."""
+    from playwright.async_api import async_playwright
+    card = """
+    <ul><li data-occludable-job-id="4493407496">
+      <div class="job-card-v2">
+        <a href="https://www.linkedin.com/jobs/view/4493407496/"><strong>Head Global IT</strong></a>
+        <span class="visually-hidden">Head Global IT with verification</span>
+        <div class="xyz-subtitle-2026">Aebi Schmidt Group</div>
+        <div class="xyz-caption-2026">Frauenfeld, Thurgau, Switzerland (Hybrid)</div>
+        <div>Promoted</div>
+      </div>
+    </li></ul>"""
+    svc = LinkedInBrowserService()
+    svc._last_auth_state = "public"          # one extraction pass, no scrolling
+    svc._current_user_id = 0
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(card)
+        jobs = await svc._extract_job_cards(page, 10)
+        await browser.close()
+    assert len(jobs) == 1, jobs
+    assert jobs[0]["company"] == "Aebi Schmidt Group", jobs[0]
+    assert jobs[0]["location"].startswith("Frauenfeld")
+
+
+async def test_a_2026_card_without_li_or_data_attributes_yields_its_company():
+    """The live card from 2026-12-01 (obfuscated classes, no <li>): the job link's
+    parent was only the title paragraph, so the company was never in the 'card'."""
+    from playwright.async_api import async_playwright
+
+    def card(jid, title, company, place):
+        return (f'<div class="gbaz1"><div class="gbaz2"><p class="gbajri">'
+                f'<a class="gbafv8" href="https://www.linkedin.com/jobs/view/{jid}/?trackingId=x">{title}</a>'
+                f'<span> </span><a href="#"><span role="img" aria-label="Verified job"></span></a></p>'
+                f'<div class="gbaq1">{company}</div><div class="gbaq2">{place}</div>'
+                f'<div class="gbaq3">Promoted</div></div></div>')
+    html = ('<main><h2>Top job picks for you</h2><div class="list">'
+            + card("4496362082", "Head of Software and Product Engineering", "Acme Robotics AG", "Zug, Switzerland (On-site)")
+            + card("4496362099", "Head of IT", "Beta Bank", "Zürich, Switzerland")
+            + '</div></main>')
+    svc = LinkedInBrowserService()
+    svc._last_auth_state = "public"
+    svc._current_user_id = 0
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(html)
+        jobs = await svc._extract_job_cards(page, 10)
+        await browser.close()
+    got = {j["linkedin_job_id"]: (j["company"], j["location"]) for j in jobs}
+    assert got == {"4496362082": ("Acme Robotics AG", "Zug, Switzerland (On-site)"),
+                   "4496362099": ("Beta Bank", "Zürich, Switzerland")}, got

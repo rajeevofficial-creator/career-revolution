@@ -861,6 +861,8 @@ class LinkedInSession(Base):
     session_state = Column(String(32), nullable=True)
     session_message = Column(String(500), nullable=True)
     session_checked_at = Column(DateTime, nullable=True)
+    # The last fetch's capture health (app/services/linkedin_capture.py), JSON.
+    capture_health = Column(Text, nullable=True)
 
     last_login_at = Column(DateTime, nullable=True)
     last_fetch_at = Column(DateTime, nullable=True)
@@ -903,6 +905,8 @@ class LinkedInJob(Base):
     alignment_score = Column(Integer, nullable=True)
     is_eligible = Column(Boolean, default=True, index=True)
     eligibility_reason = Column(String(255), nullable=True)
+    # Which capture tier supplied each field: {"company": "structure", ...}
+    capture_provenance = Column(Text, nullable=True)
 
     # Source: "jobs_for_you" | "search" | "saved"
     fetch_source = Column(String(50), default="jobs_for_you")
@@ -1177,6 +1181,7 @@ if DATABASE_URL.startswith("sqlite") and not os.getenv("SKIP_AUTO_MIGRATE"):
             ("session_state", "VARCHAR(32)"),
             ("session_message", "VARCHAR(500)"),
             ("session_checked_at", "DATETIME"),
+            ("capture_health", "TEXT"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE linkedin_sessions ADD COLUMN {col} {col_type}")
@@ -1243,6 +1248,7 @@ if DATABASE_URL.startswith("sqlite") and not os.getenv("SKIP_AUTO_MIGRATE"):
         for col, col_type in [
             ("is_eligible", "BOOLEAN DEFAULT 1"),
             ("eligibility_reason", "VARCHAR(255)"),
+            ("capture_provenance", "TEXT"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE linkedin_jobs ADD COLUMN {col} {col_type}")
