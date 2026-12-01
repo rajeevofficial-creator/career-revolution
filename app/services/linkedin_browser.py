@@ -10,8 +10,10 @@ Design principles:
 
 import asyncio
 import json
+import os
 import logging
 import random
+import re
 from datetime import datetime, timedelta
 
 from playwright_stealth import Stealth
@@ -84,6 +86,30 @@ SESSION_TTL_DAYS = 25
 # Minimum gap between fetch calls — don't hammer LinkedIn
 _MIN_FETCH_INTERVAL_MINUTES = 30
 
+#: LinkedIn runs on its own like every other source (found 2026-12-01: it ran
+#: only when a button was clicked, and had produced nothing for 18 days).
+LINKEDIN_FETCH_EVERY_HOURS = 24
+#: No successful fetch for this long is a banner condition.
+LINKEDIN_STALE_AFTER_DAYS = 3
+#: After a failed sign-in, wait this long before the scheduler tries again —
+#: repeated failed logins are how an account gets locked.
+LINKEDIN_RETRY_AFTER_FAILED_LOGIN_HOURS = 24
+
+
+def scheduled_fetch_verdict(row, now) -> Tuple[bool, bool]:
+    """(fetch now?, stale?) for one stored session. Pure, so a test can pin it."""
+    if row is None or not (row.cookies_enc or (row.linkedin_email_enc and row.linkedin_pw_enc)):
+        return False, False
+    last = row.last_fetch_at
+    stale = last is None or (now - last) > timedelta(days=LINKEDIN_STALE_AFTER_DAYS)
+    due = last is None or (now - last) >= timedelta(hours=LINKEDIN_FETCH_EVERY_HOURS)
+    if due and credentials_rejected(row.session_message or ""):
+        due = False   # never retried until the user saves new credentials
+    if due and row.session_state == "login_failed" and row.session_checked_at and \
+            (now - row.session_checked_at) < timedelta(hours=LINKEDIN_RETRY_AFTER_FAILED_LOGIN_HOURS):
+        due = False
+    return due, stale
+
 # LinkedIn geoId per country. Deliberately sparse: a wrong geoId returns
 # another country's jobs with no error, so only ids confirmed against live
 # LinkedIn belong here. Countries not listed fall back to the `location=`
@@ -144,6 +170,97 @@ async def _slow_type(page, selector: str, text: str):
         await asyncio.sleep(random.uniform(0.05, 0.18))
 
 
+
+#: Where a signed-in session lands. Data, not branches.
+_SIGNED_IN_PATHS = ("/feed", "/mynetwork", "/jobs", "/in/", "/messaging", "/notifications")
+
+
+def _is_signed_in_url(url: str) -> bool:
+    from urllib.parse import urlparse
+    path = urlparse(url or "").path or ""
+    return any(path.startswith(p) or p in path for p in _SIGNED_IN_PATHS)
+
+
+async def _has_session_cookie(ctx) -> bool:
+    """True when LinkedIn has issued its authenticated-session cookie (li_at)."""
+    try:
+        return any(c.get("name") == "li_at" and c.get("value") for c in await ctx.cookies("https://www.linkedin.com"))
+    except Exception:
+        return False
+
+
+async def _settled_url(page, timeout_s: float = 12.0) -> str:
+    """The URL once LinkedIn has finished redirecting: wait for the document to
+    load and for the transient login-submit step to pass."""
+    deadline = asyncio.get_event_loop().time() + timeout_s
+    url = page.url
+    while asyncio.get_event_loop().time() < deadline:
+        try:
+            await page.wait_for_load_state("domcontentloaded", timeout=4000)
+        except Exception:
+            pass
+        url = page.url
+        if "login-submit" not in url:
+            return url
+        await asyncio.sleep(0.8)
+    return url
+
+
+async def _first_present(page, selectors):
+    """First selector present on the page; a page navigating mid-read is
+    'not found', never a crash."""
+    for sel in selectors:
+        try:
+            el = await page.query_selector(sel)
+            if el:
+                return el
+        except Exception:
+            return None
+    return None
+
+
+def _evidence_path(user_id: int, name: str) -> str:
+    """Private, per-user location for login evidence (§0.11/§0.12). It used to be
+    the git-tracked scratch/ folder: a picture of a sign-in page, in the repo."""
+    folder = os.path.join("uploads", str(user_id), "linkedin")
+    os.makedirs(folder, exist_ok=True)
+    return os.path.join(folder, name)
+
+
+async def _capture_login_evidence(page, user_id: int) -> str:
+    """Screenshot plus the page's message; best-effort. A known rejection phrase
+    anywhere on the page outranks the opening text, which is only the header —
+    LinkedIn's "Falsche E-Mail-Adresse oder falsches Passwort" sits below the
+    form and matched none of the error selectors (2026-12-01)."""
+    try:
+        await page.screenshot(path=_evidence_path(user_id, "login_unexpected.png"), full_page=True)
+    except Exception:
+        pass
+    try:
+        text = " ".join((await page.inner_text("body")).split())
+    except Exception:
+        return ""
+    low = text.lower()
+    for phrase in CREDENTIAL_REJECTED_PHRASES:
+        i = low.find(phrase)
+        if i >= 0:
+            return text[i:i + 120]
+    return text[:240]
+
+
+#: Wrong-credential messages, in the languages LinkedIn serves. Data, not logic.
+CREDENTIAL_REJECTED_PHRASES = (
+    "falsche e-mail-adresse oder falsches passwort", "falsches passwort", "wrong email or password",
+    "that's not the right password", "wrong password", "incorrect password", "couldn't find a linkedin account",
+    "adresse e-mail ou mot de passe incorrect", "mot de passe incorrect", "password errata", "e-mail o password errat",
+)
+
+
+def credentials_rejected(message: str) -> bool:
+    low = (message or "").lower()
+    return any(p in low for p in CREDENTIAL_REJECTED_PHRASES) or "rejected the stored e-mail or password" in low
+
+
 class LinkedInBrowserService:
     """
     Manages a Playwright browser session for one LinkedIn user account.
@@ -165,9 +282,42 @@ class LinkedInBrowserService:
         row.session_checked_at = datetime.utcnow()
         # A session LinkedIn will not accept is not a valid session, whatever
         # its age. Marking it invalid is what drives the reconnect banner.
-        if state != "authenticated":
+        if state not in ("authenticated", "checking"):
             row.is_valid = False
         db.commit()
+        if state == "checking":
+            return
+        # The banner, not only the log (§0.8). CLAUDE.md listed "LinkedIn session
+        # invalid" as a banner condition; nothing raised it, and LinkedIn
+        # produced no jobs for 18 days without a word (found 2026-12-01).
+        try:
+            from app.services.system_issues import raise_issue, resolve_issue
+            if state == "authenticated":
+                resolve_issue(db, "linkedin_session")
+            else:
+                raise_issue(db, "linkedin_session", "LinkedIn is not fetching jobs",
+                            f"{message[:300]} Reconnect under LinkedIn > Session, or update the stored "
+                            "LinkedIn credentials.", severity="warning")
+            db.commit()
+        except Exception:
+            pass
+
+    async def verify_login(self, db: Session, user_id: int) -> Tuple[bool, str]:
+        """
+        Sign in once and record the outcome, for the page to show within seconds.
+
+        Marks the session "checking" first, so a poller can tell "not finished"
+        from the previous result. A rejected password is recorded in the words
+        `credentials_rejected()` recognises, which pauses automatic retries.
+        """
+        self._record_session_state(db, user_id, "checking", "Checking the LinkedIn sign-in…")
+        try:
+            ok, msg = await self.login(db, user_id)
+        except Exception as e:
+            ok, msg = False, f"Browser error: {e}"
+        if not ok:
+            self._record_session_state(db, user_id, "login_failed", msg)
+        return ok, msg
 
     def session_status(self, db: Session, user_id: int) -> Dict:
         """
@@ -229,9 +379,22 @@ class LinkedInBrowserService:
         if not row:
             row = LinkedInSession(user_id=user_id)
             db.add(row)
+        # Invalidate the session only when the credentials actually changed.
+        # Every settings save used to set is_valid=False while session_state
+        # still read "authenticated" — the UI said connected, the next fetch had
+        # to sign in again. Compared in memory; nothing is logged.
+        def _same(enc, plain):
+            try:
+                return bool(enc) and decrypt_value(enc) == plain
+            except Exception:
+                return False
+        changed = not (_same(row.linkedin_email_enc, email) and _same(row.linkedin_pw_enc, password))
         row.linkedin_email_enc = encrypt_value(email)
         row.linkedin_pw_enc = encrypt_value(password)
-        row.is_valid = False
+        if changed:
+            row.is_valid = False
+            row.session_state = "credentials_changed"
+            row.session_message = "New LinkedIn credentials saved; the next fetch signs in with them."
 
         # Keep AutoApplyCredential in sync so Auto-Apply & LinkedIn share one credential set
         aa_creds = db.query(AutoApplyCredential).filter(AutoApplyCredential.user_id == user_id).first()
@@ -344,10 +507,8 @@ class LinkedInBrowserService:
 
                     # Debug: Save screenshot before clicking submit
                     try:
-                        import os
-                        os.makedirs("scratch", exist_ok=True)
-                        await page.screenshot(path="scratch/app_before_submit.png")
-                        logger.info(f"[LinkedIn] Saved app_before_submit.png. Page title: {await page.title()}, URL: {page.url}")
+                        await page.screenshot(path=_evidence_path(user_id, "login_before_submit.png"))
+                        logger.info(f"[LinkedIn] Saved pre-submit screenshot (private). Page title: {await page.title()}, URL: {page.url}")
                     except Exception as sse:
                         logger.error(f"[LinkedIn] Failed to save pre-submit screenshot: {sse}")
 
@@ -386,26 +547,58 @@ class LinkedInBrowserService:
                         logger.info("[LinkedIn] Fallback: Pressing Enter on password input field...")
                         await pw_input.press("Enter")
 
-                    await _human_delay(4.0, 6.0)
+                    # Wait for the outcome rather than a fixed 4-6 s: the submit goes
+                    # through an intermediate URL and is often slower than that, and
+                    # a slow redirect then read as "still on the login page".
+                    try:
+                        await page.wait_for_function(
+                            """() => !/\\/login\\/?(\\?|$)/.test(location.pathname + location.search)
+                                     || !!document.querySelector("[role='alert'], #error-for-password, #error-for-username, .form__label--error, iframe[src*='captcha'], iframe[title*='challenge' i]")""",
+                            timeout=20000,
+                        )
+                    except Exception:
+                        pass
+                    await _human_delay(1.5, 2.5)
 
-                    # Check for 2FA / security challenge
-                    current_url = page.url
-                    if "checkpoint" in current_url or "challenge" in current_url:
+                    # Judge the SETTLED page. A successful sign-in passes through
+                    # /checkpoint/lg/login-submit on its way to /feed: read mid-
+                    # redirect it looked like a 2FA challenge, and reading the page
+                    # for errors during the redirect crashed ("Execution context was
+                    # destroyed") — a working sign-in reported as failed, and its
+                    # cookies discarded (2026-12-01).
+                    current_url = await _settled_url(page)
+                    # The session cookie is the evidence, not the address bar:
+                    # LinkedIn's login page renders the feed in place and the URL
+                    # still read /login/ on a working sign-in (2026-12-01, twice).
+                    signed_in = await _has_session_cookie(ctx) or _is_signed_in_url(current_url)
+                    if signed_in:
+                        current_url = current_url if _is_signed_in_url(current_url) else "https://www.linkedin.com/feed/"
+                    elif "checkpoint/challenge" in current_url or "/challenge" in current_url or \
+                            ("checkpoint" in current_url and "login-submit" not in current_url):
                         await browser.close()
                         return False, "LinkedIn requires verification (2FA/security check). Please complete it manually in your browser once, then try reconnecting."
 
-                    if "feed" not in current_url and "mynetwork" not in current_url and "jobs" not in current_url:
+                    if not _is_signed_in_url(current_url):
                         # Still on login — try to read error text from page
-                        error_el = (
-                            await page.query_selector("[role='alert']") or
-                            await page.query_selector(".alert") or
-                            await page.query_selector("#error-for-password") or
-                            await page.query_selector("#error-for-username") or
-                            await page.query_selector(".form__label--error") or
-                            await page.query_selector("form .error")
-                        )
+                        error_el = await _first_present(page, [
+                            "[role='alert']", ".alert", "#error-for-password", "#error-for-username",
+                            ".form__label--error", "form .error",
+                        ])
                         error_msg = (await error_el.inner_text()).strip() if error_el else f"Unexpected page: {current_url}"
+                        # Evidence before teardown (§0.12): what LinkedIn actually
+                        # showed. "Unexpected page" alone cannot tell a rejected
+                        # password from a challenge or an unchanged form.
+                        if not error_el:
+                            evidence = await _capture_login_evidence(page, user_id)
+                            if evidence:
+                                error_msg += f" — page said: {evidence}"
                         await browser.close()
+                        # A rejected password is its own state: retrying it is how
+                        # an account gets locked, so nothing retries until the
+                        # credentials change (scheduled_fetch_verdict).
+                        if credentials_rejected(error_msg):
+                            return False, ("LinkedIn rejected the stored e-mail or password. Update the LinkedIn "
+                                           "credentials in Auto-Application Settings; automatic sign-in is paused until then.")
                         return False, f"Login failed: {error_msg}"
 
                     # Grab profile name from nav
@@ -417,7 +610,8 @@ class LinkedInBrowserService:
                         profile_url = page.url
                         title = await page.title()
                         # Title is usually "Name | LinkedIn"
-                        profile_name = title.split("|")[0].strip() if "|" in title else None
+                        # "(34) Rajeev Sharma | LinkedIn": the leading count is unread notifications.
+                        profile_name = re.sub(r"^\(\d+\)\s*", "", title.split("|")[0].strip()) if "|" in title else None
                     except Exception:
                         pass
 
@@ -431,15 +625,19 @@ class LinkedInBrowserService:
                     row.profile_name = profile_name
                     row.profile_url = profile_url
                     db.commit()
+                    # Record success the moment it happens: it used to be recorded
+                    # only after a full job fetch, so the banner said "failed" for
+                    # minutes after a working sign-in, and the page could not tell.
+                    self._record_session_state(db, user_id, "authenticated",
+                                               f"Signed in as {profile_name or 'your LinkedIn account'}.")
 
                     logger.info(f"[LinkedIn] Login successful for user {user_id} ({profile_name})")
                     return True, f"Connected as {profile_name or email}"
                 except Exception as inner_e:
                     import os
-                    os.makedirs("scratch", exist_ok=True)
                     try:
-                        await page.screenshot(path="scratch/app_login_error.png")
-                        logger.info("Saved error screenshot to scratch/app_login_error.png")
+                        await page.screenshot(path=_evidence_path(user_id, "login_error.png"))
+                        logger.info("Saved LinkedIn login error screenshot (private evidence folder)")
                     except Exception as ss_e:
                         logger.error(f"Failed to capture screenshot inside try: {ss_e}")
                     raise inner_e
@@ -449,9 +647,8 @@ class LinkedInBrowserService:
             try:
                 if 'page' in locals() and page:
                     import os
-                    os.makedirs("scratch", exist_ok=True)
-                    await page.screenshot(path="scratch/app_login_error.png")
-                    logger.info("Saved error screenshot to scratch/app_login_error.png")
+                    await page.screenshot(path=_evidence_path(user_id, "login_error.png"))
+                    logger.info("Saved LinkedIn login error screenshot (private evidence folder)")
             except Exception as se:
                 logger.error(f"Failed to save error screenshot: {se}")
             return False, f"Browser error: {e}"
@@ -1812,3 +2009,9 @@ class LinkedInBrowserService:
             logger.error(f"[LinkedIn Auto-Post] Error for user {user_id}: {e}")
             return False, f"Browser automation error while posting to LinkedIn: {e}", None
 
+
+
+async def run_linkedin_isolated(work):
+    """LinkedIn browser work off the server loop (see app/services/isolated.py)."""
+    from app.services.isolated import run_isolated
+    return await run_isolated(work)

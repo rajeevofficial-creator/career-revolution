@@ -212,25 +212,26 @@ class JobPreparationAgent:
 
     def _generate_markdown_cv(self, context: Dict[str, Any]) -> str:
         """Convert structured CV context into a clean Markdown string for editing."""
-        md = f"# {context.get('name', 'N/A')}\n"
-        md += f"{context.get('tagline', 'N/A')}\n\n"
-        
-        md += "## CONTACT\n"
-        md += f"- Location: {context.get('location', 'N/A')}\n"
-        md += f"- Phone: {context.get('phone', 'N/A')}\n"
-        md += f"- Email: {context.get('email', 'N/A')}\n"
-        if context.get('linkedin_url'):
-            md += f"- LinkedIn: {context['linkedin_url']}\n"
-        md += "\n"
-        
-        md += "## PERSONAL\n"
-        md += f"- Date of Birth: {context.get('dob', 'N/A')}\n"
-        md += f"- Nationality: {context.get('nationality', 'N/A')}\n"
-        md += f"- Marital Status: {context.get('marital_status', 'N/A')}\n"
-        md += f"- Work Authorization: {context.get('work_auth', 'N/A')}\n\n"
-        
+        # §0.15: a field the profile does not hold is omitted — never "N/A",
+        # which would print on the CV an employer receives.
+        def _rows(pairs):
+            return "".join(f"- {label}: {context[key]}\n" for label, key in pairs if context.get(key))
+
+        md = f"# {context.get('name') or ''}\n"
+        md += f"{context.get('tagline') or ''}\n\n"
+
+        contact = _rows([("Location", "location"), ("Phone", "phone"), ("Email", "email"),
+                         ("LinkedIn", "linkedin_url")])
+        if contact:
+            md += "## CONTACT\n" + contact + "\n"
+
+        personal = _rows([("Date of Birth", "dob"), ("Nationality", "nationality"),
+                          ("Marital Status", "marital_status"), ("Work Authorization", "work_auth")])
+        if personal:
+            md += "## PERSONAL\n" + personal + "\n"
+
         md += "## EXPERTISE\n"
-        md += f"{context.get('expertise_summary', 'N/A')}\n\n"
+        md += f"{context.get('expertise_summary') or ''}\n\n"
 
         if context.get('competency_matrix'):
             md += "## EXECUTIVE COMPETENCY MATRIX\n"
@@ -578,11 +579,12 @@ class JobPreparationAgent:
         logger.info(f"Battle Plan generated with Structured Intelligence: {json.dumps(battle_plan, indent=2)}")
 
         # Contact salutation for Cover Letter
-        salutation = "Dear Hiring Manager,"
-        if structured_intel.get("reporting_manager"):
-            salutation = f"Dear {structured_intel['reporting_manager']},"
-        elif structured_intel.get("hr_recruiter_contact"):
-            salutation = f"Dear {structured_intel['hr_recruiter_contact']},"
+        # In the posting's language: a German letter opened "Dear Hiring Manager,"
+        # (Opacc, Stämpfli, 2026-11-30) because this was an English literal.
+        from app.services.text_language import detect_language, salutation as _salutation
+        letter_language = detect_language(job_description)
+        self._letter_contact = structured_intel.get("reporting_manager") or structured_intel.get("hr_recruiter_contact")
+        salutation = _salutation(letter_language, self._letter_contact)
 
         # --- PHASE 2: WRITE ---
         prompt = f"""
@@ -1103,9 +1105,14 @@ class JobPreparationAgent:
             # Strip trailing sign-offs to prevent duplicate rendering with the
             # HTML template, which adds its own.
             cl_text = re.sub(
-                r'\n+(Sincerely|Best regards|Kind regards|Warm regards),?\s*\n+.*$',
+                r'\n+(Sincerely|Best regards|Kind regards|Warm regards|Freundliche Gr(?:ü|ue|u)(?:ss|ß)e|'
+                r'Mit freundlichen Gr(?:ü|ue|u)(?:ss|ß)en|Beste Gr(?:ü|ue|u)(?:ss|ß)e|Meilleures salutations|'
+                r'Cordialement|Veuillez agréer[^\n]*|Cordiali saluti|Distinti saluti),?\s*(\n+.*)?$',
                 '', cl_text, flags=re.IGNORECASE | re.DOTALL,
             ).strip()
+            # The opening speaks the body's language (§0.16; Stämpfli 2026-11-30).
+            from app.services.text_language import align_salutation
+            cl_text = align_salutation(cl_text, getattr(self, "_letter_contact", None))
             response_data['cover_letter'] = cl_text
 
         if 'tailored_experiences' in response_data:

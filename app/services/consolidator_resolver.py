@@ -106,8 +106,14 @@ SHARED_TENANT_ATS_HOSTS = (
     "personio.com",
 )
 
+#: jobs.ch serves the same ad under a path per site language. Only the English
+#: one was recognised, so a German link handed over by job-room
+#: (/de/stellenangebote/detail/<id>) was never resolved and the Stämpfli
+#: application stopped as "unresolved" (2026-11-30). Data, not branches (§0.1).
+_JOBS_CH_DETAIL_SEGMENTS = ("vacancies", "stellenangebote", "offres-emplois", "offerte-lavoro")
 _JOBS_CH_ID_RE = re.compile(
-    r"/vacancies/detail/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
+    r"/(?:" + "|".join(_JOBS_CH_DETAIL_SEGMENTS) + r")/detail/"
+    r"([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})",
     re.IGNORECASE,
 )
 _JOBS_CH_API_URL = "https://www.jobs.ch/api/v1/public/search/job/{id}"

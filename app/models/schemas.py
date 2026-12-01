@@ -468,16 +468,24 @@ class AutoApplySettingsRequest(BaseModel):
 
 
 class AutoApplySettingsResponse(BaseModel):
-    """Response: usernames and decrypted passwords for the authenticated user."""
+    """Usernames and whether a password is stored — never the password itself.
+
+    It used to return both passwords decrypted, and the page pre-filled them into
+    the form: a stored secret leaving the server on every page load (2026-12-01).
+    There is deliberately no field that could carry one.
+    """
     configured: bool = False
     linkedin_url: Optional[str] = None
     linkedin_username: Optional[str] = None
     linkedin_password_set: bool = False              # True if a password is stored
-    linkedin_password: Optional[str] = None
+    # After a save: what happened to the LinkedIn credentials — the page must
+    # report this, not assume a sign-in was started.
+    linkedin_status: Optional[str] = None             # changed | unchanged | unchanged_rejected
+    email_status: Optional[Dict[str, Any]] = None     # {"ok", "message"} after a new e-mail password is saved
+    password_reveal_consent: bool = False             # the user agreed to see saved passwords
 
     email_username: Optional[str] = None
     email_password_set: bool = False                 # True if a password is stored
-    email_password: Optional[str] = None
 
     llm_provider: str = "gemini"                     # Active AI provider for this user
     portal_defaults: Optional[Dict[str, Any]] = None # User's standard portal questionnaire defaults
@@ -504,6 +512,7 @@ class AutoApplyAccountResponse(AutoApplyAccountCreate):
     mode: Optional[str] = None
     mode_label: Optional[str] = None
     mode_evidence: Optional[str] = None
+    password_set: bool = False
 
     class Config:
         from_attributes = True

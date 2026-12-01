@@ -5782,9 +5782,67 @@ function selectLLMProvider(provider) {
     }
 }
 
-function toggleInputPassword(inputId, btnEl) {
+// ── Showing saved passwords: asked once, recorded with a timestamp ──────────
+let _passwordRevealConsent = null;   // null = unknown, true/false once known
+
+async function ensurePasswordRevealConsent() {
+    if (_passwordRevealConsent === true) return true;
+    const NL = String.fromCharCode(10);
+    const ok = confirm(
+        'Show your saved passwords in Career Revolution?' + NL + NL +
+        '• They stay encrypted in the database and are only sent to you, when you click the eye.' + NL +
+        '• Anyone using this browser while you are signed in could then see them.' + NL + NL +
+        'You can withdraw this at any time in Auto-Application Settings.');
+    if (!ok) return false;
+    try {
+        const r = await fetch(`${API_BASE_URL}/auto-apply/settings/password-reveal-consent`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ consent: true })
+        });
+        _passwordRevealConsent = r.ok;
+        const consentBox = document.getElementById('aaRevealConsent');
+        if (consentBox && r.ok) consentBox.checked = true;
+        return r.ok;
+    } catch (e) {
+        return false;
+    }
+}
+
+async function setPasswordRevealConsent(allow) {
+    try {
+        const r = await fetch(`${API_BASE_URL}/auto-apply/settings/password-reveal-consent`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${authToken}`, 'Content-Type': 'application/json' },
+            body: JSON.stringify({ consent: !!allow })
+        });
+        _passwordRevealConsent = r.ok ? !!allow : _passwordRevealConsent;
+        showToast(allow ? 'Saved passwords can be shown when you click the eye.' : 'Saved passwords will no longer be shown.', 'info');
+        await loadAutoApplyAccounts();
+    } catch (e) { /* the toggle reloads its real state on the next settings load */ }
+}
+
+//: Which saved password each settings field can reveal on request.
+const REVEALABLE_PASSWORDS = { aaLinkedinPass: 'linkedin', aaEmailPass: 'email' };
+
+async function toggleInputPassword(inputId, btnEl) {
     const input = document.getElementById(inputId);
     if (!input) return;
+    // An empty field with a saved password: fetch it on this explicit click, so
+    // the owner can see what is stored. It is never sent with the page itself.
+    if (input.type === 'password' && !input.value && REVEALABLE_PASSWORDS[inputId]) {
+        try {
+            const url = `${API_BASE_URL}/auto-apply/settings/password/${REVEALABLE_PASSWORDS[inputId]}`;
+            const get = () => fetch(url, { headers: { 'Authorization': `Bearer ${authToken}` }, cache: 'no-store' });
+            let r = await get();
+            if (r.status === 403 && await ensurePasswordRevealConsent()) r = await get();
+            if (r.ok) {
+                input.value = (await r.json()).password || '';
+                input.dataset.revealed = '1';
+                input.dataset.revealedValue = input.value;
+            }
+        } catch (e) { /* show nothing rather than break the form */ }
+    }
     const isPwd = input.type === 'password';
     input.type = isPwd ? 'text' : 'password';
     if (btnEl) {
@@ -5929,43 +5987,48 @@ async function loadAutoApplySettings() {
 
         const alert = document.getElementById('autoApplySettingsAlert');
 
+        _passwordRevealConsent = !!data.password_reveal_consent;
+        const consentBox = document.getElementById('aaRevealConsent');
+        if (consentBox) consentBox.checked = _passwordRevealConsent;
         if (data.configured) {
             if (data.linkedin_url) document.getElementById('aaLinkedinUrl').value = data.linkedin_url;
             if (data.linkedin_username) document.getElementById('aaLinkedinUser').value = data.linkedin_username;
             if (data.email_username) document.getElementById('aaEmailUser').value = data.email_username;
+            // The server never sends a stored password back. The field stays empty
+            // and editable; typing a new one and saving replaces the stored one.
             const liPassEl = document.getElementById('aaLinkedinPass');
             const emPassEl = document.getElementById('aaEmailPass');
             if (liPassEl) {
-                liPassEl.value = data.linkedin_password || '';
-                liPassEl.placeholder = data.linkedin_password_set ? '•••••••• (saved)' : 'Enter LinkedIn password';
+                liPassEl.value = '';
+                liPassEl.placeholder = data.linkedin_password_set ? 'Saved — click the eye to show it, or type a new one' : 'Enter LinkedIn password';
             }
             if (emPassEl) {
-                emPassEl.value = data.email_password || '';
-                emPassEl.placeholder = data.email_password_set ? '•••••••• (saved)' : 'Enter Email / IMAP password';
+                emPassEl.value = '';
+                emPassEl.placeholder = data.email_password_set ? 'Saved — click the eye to show it, or type a new one' : 'Enter Email / IMAP password';
             }
             if (alert) {
                 alert.textContent = '✓ Credentials configured. Type a new password anytime to overwrite, or click Reset Passwords.';
                 alert.className = 'alert alert-success py-2 small mb-3';
                 alert.style.display = 'block';
             }
-            // Restore provider selection
-            if (data.llm_provider) selectLLMProvider(data.llm_provider);
         }
 
         if (data.portal_defaults) {
             const pd = data.portal_defaults;
             const setVal = (id, v) => { const el = document.getElementById(id); if (el && v !== undefined && v !== null) el.value = v; };
-            // Salutation and gender are never assumed: blank means the agent leaves those questions for you.
+            // Every answer comes from what this user saved; blank means the agent
+            // leaves that question for them (§0.13). Gender and salutation are read
+            // from the profile, their only owner.
             setVal('aaDefSalutation', pd.salutation || '');
             setVal('aaDefGender', pd.gender || '');
-            setVal('aaDefSource', pd.referral_source || 'LinkedIn');
-            setVal('aaDefNoticeDropdown', pd.notice_period_dropdown || '2 Months');
-            setVal('aaDefNoticeText', pd.notice_period_text || '2 months (can be mutually decided)');
-            setVal('aaDefSalaryStmt', pd.salary_statement || 'Aligned to market as per the role');
-            setVal('aaDefSalaryRange', pd.salary_range_chf || '200,000 - 250,000');
-            setVal('aaDefWorkAuth', pd.work_authorized_ch || 'Yes');
-            setVal('aaDefSponsorship', pd.require_sponsorship || 'No');
-            setVal('aaDefPriorEmp', pd.previously_employed || 'No');
+            setVal('aaDefSource', pd.referral_source || '');
+            setVal('aaDefNoticeDropdown', pd.notice_period_dropdown || '');
+            setVal('aaDefNoticeText', pd.notice_period_text || '');
+            setVal('aaDefSalaryStmt', pd.salary_statement || '');
+            setVal('aaDefSalaryRange', pd.salary_range_chf || '');
+            setVal('aaDefWorkAuth', pd.work_authorized_ch || '');
+            setVal('aaDefSponsorship', pd.require_sponsorship || '');
+            setVal('aaDefPriorEmp', pd.previously_employed || '');
         }
 
         // Load portal accounts
@@ -5981,24 +6044,26 @@ async function saveAutoApplySettings() {
         linkedin_url: document.getElementById('aaLinkedinUrl').value.trim() || null,
         linkedin_username: document.getElementById('aaLinkedinUser').value.trim() || null,
         email_username: document.getElementById('aaEmailUser').value.trim() || null,
-        llm_provider: document.getElementById('aaLlmProvider').value || 'gemini',
         portal_defaults: {
             salutation: getVal('aaDefSalutation', ''),
             gender: getVal('aaDefGender', ''),
-            referral_source: getVal('aaDefSource', 'LinkedIn'),
-            notice_period_dropdown: getVal('aaDefNoticeDropdown', '2 Months'),
-            notice_period_text: getVal('aaDefNoticeText', '2 months (can be mutually decided)'),
+            referral_source: getVal('aaDefSource', ''),
+            notice_period_dropdown: getVal('aaDefNoticeDropdown', ''),
+            notice_period_text: getVal('aaDefNoticeText', ''),
             salary_policy: 'blank_unless_required',
-            salary_statement: getVal('aaDefSalaryStmt', 'Aligned to market as per the role'),
-            salary_range_chf: getVal('aaDefSalaryRange', '200,000 - 250,000'),
-            work_authorized_ch: getVal('aaDefWorkAuth', 'Yes'),
-            require_sponsorship: getVal('aaDefSponsorship', 'No'),
-            previously_employed: getVal('aaDefPriorEmp', 'No'),
+            salary_statement: getVal('aaDefSalaryStmt', ''),
+            salary_range_chf: getVal('aaDefSalaryRange', ''),
+            work_authorized_ch: getVal('aaDefWorkAuth', ''),
+            require_sponsorship: getVal('aaDefSponsorship', ''),
+            previously_employed: getVal('aaDefPriorEmp', ''),
         }
     };
 
-    const liPass = document.getElementById('aaLinkedinPass').value;
-    const emPass = document.getElementById('aaEmailPass').value;
+    // A password that was only revealed (not edited) is not a new password.
+    const liEl = document.getElementById('aaLinkedinPass');
+    const emEl = document.getElementById('aaEmailPass');
+    const liPass = liEl.dataset.revealed === '1' && liEl.dataset.revealedValue === liEl.value ? '' : liEl.value;
+    const emPass = emEl.dataset.revealed === '1' && emEl.dataset.revealedValue === emEl.value ? '' : emEl.value;
     if (liPass) payload.linkedin_password = liPass;
     if (emPass) payload.email_password = emPass;
 
@@ -6013,22 +6078,107 @@ async function saveAutoApplySettings() {
         });
         if (!resp.ok) throw new Error('Failed to save');
 
-        // Clear password fields after save
-        document.getElementById('aaLinkedinPass').value = '';
-        document.getElementById('aaEmailPass').value = '';
-        document.getElementById('aaLinkedinPass').placeholder = '••••••••';
-        document.getElementById('aaEmailPass').placeholder = '••••••••';
+        const saved = await resp.json().catch(() => ({}));
+        // Clear password fields after save; the server keeps them encrypted.
+        for (const el of [liEl, emEl]) { el.value = ''; el.type = 'password'; delete el.dataset.revealed; delete el.dataset.revealedValue; }
+        document.getElementById('aaLinkedinPass').placeholder = saved.linkedin_password_set ? 'Saved — click the eye to show it, or type a new one' : 'Enter LinkedIn password';
+        document.getElementById('aaEmailPass').placeholder = saved.email_password_set ? 'Saved — click the eye to show it, or type a new one' : 'Enter Email / IMAP password';
+        // Show what was actually stored, so a value that did not save is visible.
+        if (saved.portal_defaults) {
+            const pd = saved.portal_defaults;
+            const setBack = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ''; };
+            setBack('aaDefSalutation', pd.salutation); setBack('aaDefGender', pd.gender);
+        }
 
         const alert = document.getElementById('autoApplySettingsAlert');
+        // Report what the server says happened, never assume it.
+        const LI_NOTES = {
+            changed: ' New LinkedIn password stored — checking the sign-in now (see the LinkedIn section).',
+            unchanged_rejected: ' The LinkedIn password you entered is the same one LinkedIn already rejected, so nothing was retried. Check it on linkedin.com (or reset it there), then save the new one here.',
+            unchanged: ' The LinkedIn credentials are unchanged.',
+        };
+        const liNote = LI_NOTES[saved.linkedin_status] || '';
         if (alert) {
-            alert.textContent = '✓ Credentials saved securely with encryption.';
-            alert.className = 'alert alert-success py-2 small mb-3';
+            alert.textContent = '✓ Saved securely with encryption.' + liNote;
+            alert.className = (saved.linkedin_status === 'unchanged_rejected' ? 'alert alert-warning' : 'alert alert-success') + ' py-2 small mb-3';
             alert.style.display = 'block';
         }
-        showToast('Auto-apply credentials saved securely!', 'success');
+        showToast('Settings saved.' + liNote, saved.linkedin_status === 'unchanged_rejected' ? 'warning' : 'success');
+        if (saved.linkedin_status === 'changed') pollLinkedInCheck();
+        if (saved.email_status) {
+            const box = document.getElementById('aaEmailTestResult');
+            if (box) {
+                box.className = `alert alert-${saved.email_status.ok ? 'success' : 'danger'} py-2 small mb-3`;
+                box.textContent = (saved.email_status.ok ? '✓ Mailbox works: ' : '✗ Mailbox check failed: ') + (saved.email_status.message || '');
+                box.style.display = 'block';
+            }
+        }
     } catch (e) {
         showToast('Error saving credentials: ' + e.message, 'danger');
     }
+}
+
+// ── LinkedIn sign-in check: the verdict appears on the panel within ~30 s ──
+// Nobody should watch a banner for minutes to learn whether a password works.
+async function testLinkedInLogin() {
+    const box = document.getElementById('aaLinkedinTestResult');
+    try {
+        const resp = await fetch(`${API_BASE_URL}/linkedin/verify-login`, {
+            method: 'POST', headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!resp.ok) {
+            const err = await resp.json().catch(() => ({}));
+            showLinkedInVerdict('danger', '✗ ' + (err.detail || 'Could not start the LinkedIn check.'));
+            return;
+        }
+        pollLinkedInCheck();
+    } catch (e) {
+        showLinkedInVerdict('danger', '✗ Could not start the LinkedIn check: ' + e.message);
+    }
+}
+
+function showLinkedInVerdict(kind, text) {
+    const box = document.getElementById('aaLinkedinTestResult');
+    if (!box) return;
+    box.className = `alert alert-${kind} py-2 small mb-3`;
+    box.innerHTML = text;
+    box.style.display = 'block';
+}
+
+async function pollLinkedInCheck() {
+    const btn = document.getElementById('aaTestLinkedinBtn');
+    if (btn) btn.disabled = true;
+    const started = Date.now();
+    const LIMIT_MS = 120000;
+    const tick = async () => {
+        const secs = Math.round((Date.now() - started) / 1000);
+        let st = {};
+        try {
+            const r = await fetch(`${API_BASE_URL}/linkedin/status`, { headers: { 'Authorization': `Bearer ${authToken}` } });
+            st = r.ok ? await r.json() : {};
+        } catch (e) { /* keep polling */ }
+        const state = st.session_state;
+        if (state === 'authenticated') {
+            showLinkedInVerdict('success', `✓ LinkedIn signed in${st.profile_name ? ' as <strong>' + escapeHtml(st.profile_name) + '</strong>' : ''}. Your LinkedIn jobs are being fetched now and will appear in the LinkedIn tab.`);
+            showToast('LinkedIn sign-in works.', 'success');
+            if (btn) btn.disabled = false;
+            return;
+        }
+        if (state && state !== 'checking' && state !== 'credentials_changed') {
+            showLinkedInVerdict('danger', '✗ ' + escapeHtml(st.session_message || 'LinkedIn sign-in failed.'));
+            showToast('LinkedIn sign-in failed — see the LinkedIn section.', 'danger');
+            if (btn) btn.disabled = false;
+            return;
+        }
+        if (Date.now() - started > LIMIT_MS) {
+            showLinkedInVerdict('warning', 'LinkedIn is taking longer than usual to answer. The result will appear on the banner.');
+            if (btn) btn.disabled = false;
+            return;
+        }
+        showLinkedInVerdict('info', `<i class="fas fa-spinner fa-spin me-1"></i>Checking the LinkedIn sign-in… ${secs}s (usually under 30 s)`);
+        setTimeout(tick, 3000);
+    };
+    tick();
 }
 
 async function loadAutoApplyAccounts() {
@@ -6086,7 +6236,7 @@ async function loadAutoApplyAccounts() {
                                 <td>${modeBadge}</td>
                                 <td class="font-monospace">${a.username || '—'}</td>
                                 <td class="font-monospace">
-                                    <span class="d-none" id="pwd-${a.id}">${a.password || '—'}</span>
+                                    <span class="d-none" id="pwd-${a.id}" data-withheld="${!a.password && a.password_set ? '1' : '0'}">${a.password ? escapeHtml(a.password) : '—'}</span>
                                     <span id="pwd-mask-${a.id}">••••••</span>
                                     <button class="btn btn-link btn-sm p-0 ms-1" onclick="togglePwd(${a.id})" title="Show/Hide">
                                         <i class="fas fa-eye small text-muted"></i>
@@ -6104,10 +6254,18 @@ async function loadAutoApplyAccounts() {
     }
 }
 
-function togglePwd(id) {
-    const pwd = document.getElementById(`pwd-${id}`);
-    const mask = document.getElementById(`pwd-mask-${id}`);
+async function togglePwd(id) {
+    let pwd = document.getElementById(`pwd-${id}`);
+    let mask = document.getElementById(`pwd-mask-${id}`);
     if (!pwd || !mask) return;
+    // The list carries no passwords until the user has agreed to see them.
+    if (pwd.dataset.withheld === '1') {
+        if (!await ensurePasswordRevealConsent()) return;
+        await loadAutoApplyAccounts();
+        pwd = document.getElementById(`pwd-${id}`);
+        mask = document.getElementById(`pwd-mask-${id}`);
+        if (!pwd || !mask || pwd.dataset.withheld === '1') return;
+    }
     const hidden = pwd.classList.contains('d-none');
     pwd.classList.toggle('d-none', !hidden);
     mask.classList.toggle('d-none', hidden);

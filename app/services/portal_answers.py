@@ -544,3 +544,108 @@ def choose_permit_option(app_data: Dict, options: Sequence[str]) -> Optional[int
             continue   # the form distinguishes, and the candidate is EU/EFTA (or unstated)
         hits.append(i)
     return hits[0] if len(hits) == 1 else None
+
+
+# ── A question recognised by its options (§0.13) ─────────────────────────────
+#: Option vocabularies that identify a personal question on their own, for forms
+#: whose radio group carries no question text. Stämpfli's CVdropper form
+#: (2026-11-30) showed three radios — weiblich / männlich / divers — with no
+#: legend; the profile guard saw an empty question, never fired, and the model
+#: ticked "weiblich" while its own reason said "männlich".
+_OPTION_DEFINED_QUESTIONS = {
+    "gender": {
+        "male": ["male", "man", "männlich", "mann", "homme", "masculin", "maschile", "uomo"],
+        "female": ["female", "woman", "weiblich", "frau", "femme", "féminin", "feminin", "femminile", "donna"],
+        "diverse": ["divers", "diverse", "non-binary", "nonbinary", "non binaire", "other", "andere", "autre", "altro"],
+    },
+    "salutation": {
+        "mr": ["mr", "mr.", "herr", "monsieur", "signor", "sig."],
+        "ms": ["ms", "ms.", "mrs", "mrs.", "frau", "madame", "mme", "signora", "sig.ra"],
+    },
+}
+
+
+def question_implied_by_options(options: Sequence[str]) -> Optional[str]:
+    """The personal question a group of options can only be — "gender" when at
+    least two options are distinct gender values — or None. Exact-token matches
+    only, like choose_option's country rule: an option must BE the value."""
+    norm = [re.sub(r"[^\wäöüéèàçß .-]", "", (o or "").strip().lower()) for o in options]
+    for question, values in _OPTION_DEFINED_QUESTIONS.items():
+        hit = {v for v, words in values.items() for o in norm if o in words}
+        if len(hit) >= 2:
+            return question
+    return None
+
+
+# ── Education level: ISCED 2011 (UNESCO) — one scale for degrees and options ──
+#: An education-level answer is a claim about the candidate (§0.13). Measured
+#: 2026-11-30 (EY #34, submitted): three SuccessFactors education rows went out
+#: as "High School Diploma/GED" for a candidate holding a Bachelor of Engineering
+#: and an MBA. The apply data carried no education at all, so the model "kept the
+#: closest existing selection". Both the profile's degrees and the portal's
+#: options are mapped onto ISCED levels; an answer must be a level the profile
+#: holds. Data, not branches: add a pattern, never an `if`.
+_ISCED_PATTERNS: List[tuple] = [
+    # Stems may be followed by letters ("master's", "bachelors"); abbreviations
+    # are whole words — "Diploma" ends in "ma" and was read as an M.A.
+    (8, r"(?<![a-z])(doctor\w*|ph\.?\s?d|dphil|promotion|doktor\w*|doctorat|dottorato)(?![a-z])"),
+    (7, r"(?<![a-z])(master\w*|m\.?\s?sc|m\.\s?a\.?|mba|emba|m\.?\s?eng|meng|m\.?\s?tech|llm|"
+        r"diplom[-\s]?ingenieur\w*|lizentiat|licentiate|magister|postgraduate degree)(?![a-z])"),
+    (6, r"(?<![a-z])(bachelor\w*|b\.?\s?sc|b\.\s?a\.?|b\.?\s?eng|beng|b\.?\s?tech|btech|b\.?\s?com|"
+        r"undergraduate degree|licence|laurea triennale|fachhochschul\w*)(?![a-z])"),
+    (5, r"(?<![a-z])(associate degree|higher national diploma|höhere fachschule|hf|eidg\.? diplom|short[-\s]cycle)(?![a-z])"),
+    (3, r"(?<![a-z])(high school|secondary|ged|matura|abitur|baccalauréat|gymnasi\w*|efz|apprenticeship|lehre|"
+        r"vocational|berufslehre|a[-\s]levels?)(?![a-z])"),
+]
+
+#: Canonical wording per level, as portals phrase it; choose_option maps these
+#: onto "Master's Degree (±18 years)" and the like.
+ISCED_CANONICAL = {8: "Doctorate", 7: "Master", 6: "Bachelor", 5: "Associate Degree", 3: "High School"}
+
+EDUCATION_LEVEL_WORDS = [
+    "degree", "education level", "level of education", "highest education", "highest level of education",
+    "academic degree", "type of degree", "qualification level", "abschluss", "bildungsabschluss",
+    "höchster abschluss", "ausbildungsniveau", "bildungsniveau", "diplôme", "niveau d'études",
+    "niveau de formation", "titolo di studio",
+]
+
+
+def isced_level(text: Optional[str]) -> Optional[int]:
+    """The ISCED level a degree name or an option names; None if it names none
+    (an executive-education certificate is not a degree level)."""
+    t = (text or "").lower()
+    for level, pat in _ISCED_PATTERNS:
+        if re.search(pat, t):
+            return level
+    return None
+
+
+def is_education_level_question(label: str) -> bool:
+    return bool(label) and _kw(label, EDUCATION_LEVEL_WORDS)
+
+
+def education_target_level(education: Sequence[Dict], model_value: str = "",
+                           row_institution: str = "") -> Optional[int]:
+    """
+    The level this answer must state, or None to leave the field.
+
+    1. The row names an institution the profile has -> that degree's level.
+    2. The profile holds one degree level only -> that level.
+    3. The model's answer is a level the profile holds -> keep it.
+    Otherwise None: overstating a degree is as false as understating it, so a
+    multi-degree profile is never answered by guessing which row this is.
+    """
+    levels = [(isced_level(e.get("degree")), (e.get("institution") or "")) for e in (education or [])]
+    held = {lv for lv, _ in levels if lv is not None}
+    if not held:
+        return None
+    inst = _norm(row_institution) if row_institution else ""
+    if inst:
+        for lv, name in levels:
+            n = _norm(name)
+            if lv is not None and n and (n in inst or inst in n):
+                return lv
+    if len(held) == 1:
+        return next(iter(held))
+    m = isced_level(model_value)
+    return m if m in held else None

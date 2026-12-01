@@ -521,6 +521,37 @@ _SUCCESS_SELECTORS = [
 ]
 
 
+#: A submission confirmed in words, in the languages the postings use. ONE table
+#: (§5 invariant 12): the generic check and the SuccessFactors path each kept
+#: their own list, both English plus one formal German phrase. Stämpfli's
+#: "Herzlichen Dank, Deine Daten wurden erfolgreich übermittelt" (informal
+#: German, a toast over the form) matched neither, and a submitted application
+#: was recorded as needing attention (2026-11-30).
+SUBMISSION_CONFIRMED_PHRASES = (
+    # en
+    "thank you for applying", "thank you for your application", "application has been submitted",
+    "your application has been submitted", "your application was submitted", "application submitted",
+    "application has been sent", "congratulations, your application", "we have received your application",
+    "your application was received", "your application was sent", "successfully applied",
+    "you have already applied", "already applied for this job",
+    # de (formal and informal)
+    "vielen dank für ihre bewerbung", "vielen dank für deine bewerbung", "herzlichen dank für ihre bewerbung",
+    "herzlichen dank für deine bewerbung", "danke für deine bewerbung", "danke für ihre bewerbung",
+    "ihre bewerbung wurde erfolgreich", "deine bewerbung wurde erfolgreich", "daten wurden erfolgreich übermittelt",
+    "bewerbung ist bei uns eingegangen", "bewerbung erfolgreich übermittelt", "bewerbung wurde übermittelt",
+    # fr
+    "merci pour votre candidature", "votre candidature a été envoyée", "votre candidature a bien été",
+    "votre candidature a été transmise", "nous avons bien reçu votre candidature",
+    # it
+    "grazie per la sua candidatura", "grazie per la tua candidatura", "candidatura è stata inviata",
+    "abbiamo ricevuto la sua candidatura",
+)
+
+
+def is_submission_confirmed(text_low: str) -> bool:
+    return any(p in (text_low or "") for p in SUBMISSION_CONFIRMED_PHRASES)
+
+
 # ─────────────────────────────────────────────────────────────────────────────
 # ApplyOrchestrator
 # ─────────────────────────────────────────────────────────────────────────────
@@ -574,13 +605,20 @@ class ApplyOrchestrator(BaseAgent):
         super().__init__(provider=provider)
         self._analyst = PageAnalyst(llm=self.llm)
         self._filler  = FormFiller(llm=self.llm)
+        # Per-run state also exists from construction: the Prepare-time portal
+        # probe calls _handle_auth() without run(), and crashed on the missing
+        # attribute (EY #34, 2026-11-30). run() still resets it per application.
+        self._reset_run_state()
 
-    async def run(self, page, app_data: Dict[str, Any]) -> ApplyResult:
-        """Run one application; mark the result if any LLM call was refused."""
+    def _reset_run_state(self) -> None:
         self._llm_refused = False
         self._credential_update = None
         self._portal_events = []
         self._playbook_attempts = 0
+
+    async def run(self, page, app_data: Dict[str, Any]) -> ApplyResult:
+        """Run one application; mark the result if any LLM call was refused."""
+        self._reset_run_state()
         result = await self._run(page, app_data)
         if self._llm_refused:
             result.llm_refused = True
@@ -2213,15 +2251,8 @@ class ApplyOrchestrator(BaseAgent):
                 return "SUCCESS"
             # Check if a confirmation text or modal appeared on the page
             try:
-                body_low = (await page.inner_text("body"))[:3000].lower()
-                if any(kw in body_low for kw in (
-                    "thank you for applying", "application has been submitted",
-                    "application has been sent", "successfully applied",
-                    "your application was received", "vielen dank für ihre bewerbung",
-                    "we have received your application", "already applied",
-                )):
-                    log.append("Application submission confirmation text detected on SuccessFactors!")
-                    return "SUCCESS"
+                # One phrase table (is_submission_confirmed), read by _check_success
+                # above — this block used to carry its own, drifted copy.
                 # Log any remaining validation error on the page so we know why Apply didn't submit
                 errs = await page.evaluate(
                     """() => {
@@ -2433,21 +2464,10 @@ class ApplyOrchestrator(BaseAgent):
         except Exception:
             pass
         try:
-            body_low = (await page.inner_text("body"))[:3500].lower()
-            if any(kw in body_low for kw in (
-                "thank you for applying",
-                "application has been submitted",
-                "your application has been submitted",
-                "your application was submitted",
-                "application submitted",
-                "congratulations, your application",
-                "we have received your application",
-                "your application was sent",
-                "successfully applied",
-                "you have already applied",
-                "already applied for this job",
-                "vielen dank für ihre bewerbung",
-            )):
+            # The whole body: a confirmation toast is often the LAST element in
+            # the DOM, laid over the still-visible form (Stämpfli CVdropper).
+            body_low = (await page.inner_text("body"))[:30000].lower()
+            if is_submission_confirmed(body_low):
                 return True
         except Exception:
             pass

@@ -5,6 +5,7 @@ Database models for Career Revolution.
 from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Boolean, ForeignKey
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, sessionmaker
+from app.utils.security import EncryptedText
 from datetime import datetime
 import os
 
@@ -699,6 +700,10 @@ class AutoApplyCredential(Base):
     # AI provider preference for this user: "gemini" | "claude"
     llm_provider = Column(String(20), default="gemini", nullable=True)
 
+    # When the user agreed that the app may show their saved passwords back to
+    # them (settings and portal accounts). NULL = never shown (2026-12-01).
+    password_reveal_consent_at = Column(DateTime, nullable=True)
+
     created_at = Column(DateTime, default=datetime.utcnow)
     updated_at = Column(DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
 
@@ -722,7 +727,7 @@ class AutoApplyAccount(Base):
     platform_name = Column(String(255), nullable=False)   # e.g. "Novartis Careers (Workday)"
     platform_url = Column(String(500), nullable=True)
     username = Column(String(255), nullable=True)          # The account username/email used
-    password = Column(String(255), nullable=True)          # Plaintext — user's own record
+    password = Column(EncryptedText, nullable=True)        # Fernet-encrypted at rest; reads as plaintext
     notes = Column(Text, nullable=True)                    # e.g. "Account created during Easy Apply"
     # The account's real identity: one account per ATS tenant
     # (app/services/ats_identity.py). EY and Endress+Hauser share a
@@ -1109,6 +1114,7 @@ if DATABASE_URL.startswith("sqlite") and not os.getenv("SKIP_AUTO_MIGRATE"):
         # LLM provider preference on auto_apply_credentials
         for col, col_type in [
             ("llm_provider", "VARCHAR(20)"),
+            ("password_reveal_consent_at", "DATETIME"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE auto_apply_credentials ADD COLUMN {col} {col_type}")

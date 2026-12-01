@@ -82,3 +82,10 @@ def test_the_lead_directive_never_imposes_a_fixed_career_angle():
     assert "Head of Engineering Market Insights" in d
     for angle in ("AI", "commercial", "dealmaker", "governance", "regulated"):
         assert not re.search(rf"{angle}", d, re.I), angle
+
+
+def test_a_missing_profile_field_is_omitted_not_printed_as_na():
+    """§0.15: the markdown CV printed 'Location: N/A' for any missing field."""
+    md = JobPreparationAgent._generate_markdown_cv(None, {"name": "A B", "email": "a@example.com", "tagline": "t"})
+    assert "N/A" not in md
+    assert "- Email: a@example.com" in md and "Location" not in md and "## PERSONAL" not in md

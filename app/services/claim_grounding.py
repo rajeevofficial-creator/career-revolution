@@ -75,7 +75,22 @@ KNOWN_CREDENTIAL_TERMS = {
     "iso 9001", "cmmi", "nist", "prince2", "pmp", "six sigma", "safe agile",
     # certifications
     "cissp", "cisa", "cism", "ccna", "ccnp", "csm", "pspo",
+    "rgpd",
 }
+
+#: One instrument, several names — the SAME regulation or standard as it is
+#: called in another language or spelling. Data, not logic (§0.1): add a row,
+#: never a branch. Strictly equivalence: Switzerland's revDSG/nDSG is a
+#: different law from the GDPR and is deliberately NOT listed as one.
+#: Motivated 2026-11-30: German letters to Opacc and Stämpfli wrote "DSGVO" for
+#: the candidate's genuine GDPR experience and were held as ungrounded.
+_EQUIVALENT_GROUPS = [
+    {"gdpr", "dsgvo", "rgpd"},
+    {"iso27001", "iso 27001"},
+    {"iso9001", "iso 9001"},
+    {"itil", "itil4"},
+]
+CREDENTIAL_EQUIVALENTS = {t: g - {t} for g in _EQUIVALENT_GROUPS for t in g}
 
 # Single ambiguous tokens deliberately EXCLUDED, with the reason, so nobody
 # re-adds them and reintroduces the false positives:
@@ -197,6 +212,9 @@ def check_claims(
     def _is_grounded(tok: str) -> bool:
         t = tok.lower()
         if t in grounded:
+            return True
+        # The same instrument under its name in another language (§0.1).
+        if any(eq in grounded for eq in CREDENTIAL_EQUIVALENTS.get(t, ())):
             return True
         # Multi-word phrases (e.g. "iso 27001", "six sigma", "safe agile"): grounded if all space-separated tokens are in grounded
         if " " in t:

@@ -153,3 +153,28 @@ class TestSeniorityInMatching:
         gov = {"tier1_keywords": [], "tier2_keywords": [], "tier3_keywords": []}
         r = agent.explain_alignment_score("Swiss Permit Officer", "", p, gov)
         assert not r["title_matched"], r["components"]
+
+
+def test_function_words_are_not_a_discipline(db):
+    """Batch validation 2026-11-30: "of" from "Head of IT" made every "Head of X"
+    a right-field, right-level match — Supplier Innovation and Logistics scored 98."""
+    from agents.job_search_agent.job_finder_agent import JobFinderAgent, split_target_title
+    _, disc = split_target_title("Head of IT & Digital Transformation CIO-Track Leader")
+    assert "of" not in disc and "track" not in disc
+    agent = JobFinderAgent(db)
+    p = _profile(desired_job_title=HEADLINE, user=None)
+    gov = {"tier1_keywords": [], "tier2_keywords": [], "tier3_keywords": []}
+    for off_field in ("Head of Supplier Innovation & Sustainability", "Head of Integrated Logistics",
+                      "Head of Compliance & Regulatory"):
+        r = agent.explain_alignment_score(off_field, "", p, gov)
+        assert not r["title_matched"], (off_field, r["components"])
+    assert "title_role" in agent.explain_alignment_score("Head of IT Infrastructure", "", p, gov)["components"]
+
+
+def test_titles_are_stored_without_markup():
+    """job-room embeds search highlighting: 1,450 titles were stored as
+    '<em>Head</em> Global <em>IT</em>' and would have reached a CV and letter."""
+    from agents.job_search_agent.job_finder_agent import clean_job_title
+    assert clean_job_title("<em>Head</em> Global <em>IT</em>") == "Head Global IT"
+    assert clean_job_title("R&amp;D  Manager\n") == "R&D Manager"
+    assert clean_job_title(None) == ""

@@ -29,7 +29,8 @@ from agents.core.llm_bridge import LLMTier
 from agents.apply_engine.page_analyst import PageAnalysis
 from app.services.portal_answers import (
     choose_option, choose_permit_option, history_field_kind, history_value_supported, is_personal_question,
-    is_permit_type_question, targets_for_question, to_iso_date,
+    is_permit_type_question, question_implied_by_options, targets_for_question, to_iso_date,
+    ISCED_CANONICAL, education_target_level, is_education_level_question, isced_level,
 )
 
 
@@ -47,7 +48,42 @@ _QUESTION_LABEL_JS = """el => {
         if (lg) q += ' ' + (lg.innerText || '');
     }
     q += ' ' + (el.name || '') + ' ' + (el.getAttribute('placeholder') || '');
-    return [q.slice(0, 400), own.slice(0, 120)];
+    // The labels of every option in this radio group: a group with no question
+    // text is still identifiable by its options (weiblich / männlich / divers).
+    const group = [];
+    if (el.type === 'radio' && el.name) {
+        for (const r of document.querySelectorAll(`input[type="radio"][name="${CSS.escape(el.name)}"]`)) {
+            let t = '';
+            if (r.id) { const l = document.querySelector(`label[for="${CSS.escape(r.id)}"]`); if (l) t = l.innerText; }
+            if (!t && r.closest('label')) t = r.closest('label').innerText;
+            group.push([(t || '').trim().slice(0, 60), r.getAttribute('data-cr-id') || '']);
+        }
+    }
+    return [q.slice(0, 400), own.slice(0, 120), group];
+}"""
+
+
+#: The institution named in the same repeating row as this field: the nearest
+#: ancestor holding a field labelled school / university / institution. Lets an
+#: education-level answer follow the degree that row is about.
+_ROW_INSTITUTION_JS = r"""el => {
+    const rx = /school|institution|university|universit|hochschule|schule|college|école|ecole|istituto/i;
+    let node = el.parentElement;
+    for (let depth = 0; node && depth < 8; depth++, node = node.parentElement) {
+        const hits = [];
+        for (const f of node.querySelectorAll('input, textarea')) {
+            if (f === el) continue;
+            let lab = f.getAttribute('aria-label') || f.getAttribute('title') || f.name || '';
+            if (f.id) { const l = document.querySelector(`label[for="${CSS.escape(f.id)}"]`); if (l) lab += ' ' + l.innerText; }
+            const box = f.closest('.RCMFormField, .form-group, .field');
+            if (box) { const l = box.querySelector('label'); if (l) lab += ' ' + l.innerText; }
+            const v = (f.value || f.getAttribute('value') || '').trim();
+            if (rx.test(lab) && v) hits.push(v);
+        }
+        if (hits.length === 1) return hits[0].slice(0, 120);
+        if (hits.length > 1) return '';
+    }
+    return '';
 }"""
 
 
@@ -433,10 +469,20 @@ class FormFiller(BaseAgent):
             # ── Profile authority over the model (§0.13) ─────────────────────
             # The LLM sees the profile but can still infer ("Mr, so Male").
             # For personal-fact questions the profile decides, in code.
+            # Read defensively: a short or failed read must never blank the
+            # question, because a blank question switches the guards below off.
             try:
-                q_label, own_label = await element.evaluate(_QUESTION_LABEL_JS)
+                got = list(await element.evaluate(_QUESTION_LABEL_JS) or [])
             except Exception:
-                q_label, own_label = "", ""
+                got = []
+            q_label = got[0] if len(got) > 0 else ""
+            own_label = got[1] if len(got) > 1 else ""
+            radio_group = got[2] if len(got) > 2 and isinstance(got[2], list) else []
+            # No question text, but the options name the question (§0.13).
+            if not is_personal_question(q_label) and radio_group:
+                implied = question_implied_by_options([lbl for lbl, _ in radio_group])
+                if implied:
+                    q_label = f"{implied} {q_label}".strip()
             # Permit category: the profile's permit + nationality decide, in code.
             if action == "SELECT" and is_permit_type_question(q_label):
                 opt_texts_p = await element.evaluate("el => el.options ? Array.from(el.options).map(o => (o.text || '').trim()) : null")
@@ -459,8 +505,20 @@ class FormFiller(BaseAgent):
                 if action == "SELECT":
                     value = prof_targets[0]
                 elif action == "CHECK" and own_label and choose_option(prof_targets, [own_label]) is None:
-                    log.append(f"  [{el_id}] refused to tick '{own_label[:30]}': profile says {prof_targets[0]!r}")
-                    return False
+                    # The model pointed at the wrong option of a group the profile
+                    # answers: tick the option the profile names, not nothing.
+                    labels = [lbl for lbl, _ in radio_group]
+                    pick = choose_option(prof_targets, labels) if labels else None
+                    if pick is None:
+                        log.append(f"  [{el_id}] refused to tick '{own_label[:30]}': profile says {prof_targets[0]!r}")
+                        return False
+                    right_id = radio_group[pick][1]
+                    right = await page.query_selector(f'[data-cr-id="{right_id}"]') if right_id else None
+                    if right is None:
+                        log.append(f"  [{el_id}] refused to tick '{own_label[:30]}': profile says {prof_targets[0]!r}")
+                        return False
+                    log.append(f"  [{el_id}] model chose '{own_label[:30]}' — ticking '{labels[pick][:30]}' [{right_id}] instead (profile: {prof_targets[0]!r})")
+                    element, el_id, own_label = right, right_id, labels[pick]
 
             # Work-history rows: only the profile's own employers, titles and years.
             hist_kind = history_field_kind(q_label)
@@ -468,6 +526,22 @@ class FormFiller(BaseAgent):
                     not history_value_supported(hist_kind, str(value), user_profile.get("work_history")):
                 log.append(f"  [{el_id}] refused '{str(value)[:40]}' for work-history {hist_kind} — not in the profile's work history ({q_label.strip()[:50]})")
                 return False
+
+            # Education level: a level the profile holds, on the ISCED scale (§0.13).
+            if is_education_level_question(q_label) and action in ("TYPE", "SELECT"):
+                try:
+                    row_inst = await element.evaluate(_ROW_INSTITUTION_JS)
+                except Exception:
+                    row_inst = ""
+                target = education_target_level(user_profile.get("education") or [], str(value), row_inst or "")
+                if target is None:
+                    log.append(f"  [{el_id}] refused '{str(value)[:40]}' for the education level — the profile does not "
+                               f"say which degree this row is ({q_label.strip()[:50]})")
+                    return False
+                if isced_level(str(value)) != target:
+                    log.append(f"  [{el_id}] education level '{str(value)[:40]}' -> '{ISCED_CANONICAL[target]}' "
+                               f"(profile degree, ISCED {target}{'; row: ' + row_inst[:30] if row_inst else ''})")
+                    value = ISCED_CANONICAL[target]
 
             if proxied:
                 if action in ("CHECK", "UNCHECK"):

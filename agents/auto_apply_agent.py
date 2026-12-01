@@ -36,6 +36,7 @@ from app.models.database import (
     JobOpportunity,
     User,
     UserProfile,
+    UserEducation,
     AutoApplyCredential,
     AutoApplyAccount,
     LinkedInSession,
@@ -2038,25 +2039,12 @@ class AutoApplyAgent:
         # Load user's configurable Standard Portal Questionnaire Defaults (with sensible executive defaults)
         # Salutation and gender are personal facts: never defaulted. Empty means
         # the agent leaves those questions unanswered (app/services/portal_answers.py).
-        portal_defaults = {
-            "salutation": "",
-            "gender": "",
-            "referral_source": "LinkedIn",
-            "notice_period_dropdown": "2 Months",
-            "notice_period_text": "2 months (can be mutually decided)",
-            "salary_policy": "blank_unless_required",
-            "salary_statement": "Aligned to market as per the role",
-            # Derived from the profile below — never a hardcoded figure, which
-            # was one user's expectation applied to everyone.
-            "salary_range_chf": "",
-            "salary_single_chf": "",
-            "work_authorized_ch": "Yes",
-            "work_permit_type": "Permit C (Settled Foreign National / Niederlassungsbewilligung C)",
-            "require_sponsorship": "No",
-            "previously_employed": "No",
-            "relatives_or_conflicts": "No",
-            "willing_background_check": "Yes",
-        }
+        # One table (app/services/portal_defaults.py): policies only, every
+        # personal fact blank until the user states it (§0.13).
+        from app.services.portal_defaults import fresh_defaults
+        portal_defaults = fresh_defaults()
+        portal_defaults.setdefault("salutation", "")
+        portal_defaults.setdefault("gender", "")
         # Permit facts follow from the profile's work authorisation. "C" (Swiss
         # settlement permit) already says: authorised to work, no permit or
         # sponsorship needed. Asking the user the same thing again on a
@@ -2140,6 +2128,13 @@ class AutoApplyAgent:
             "work_history": _work_history_rows(self.db, user.id) or [
                 {"title": e.get("role"), "company": e.get("company"), "dates": e.get("dates")}
                 for e in (master_ctx.get("experience") or [])[:6]
+            ],
+            # Education as the profile records it. Absent until 2026-11-30, so
+            # the form step had no degree to answer with and submitted EY's
+            # education rows as "High School Diploma/GED" (§0.13).
+            "education": [
+                {"degree": ed.degree or "", "field": ed.field_of_study or "", "institution": ed.institution or ""}
+                for ed in self.db.query(UserEducation).filter(UserEducation.user_id == user.id).all()
             ],
             "competency_pillars": [
                 {"pillar": p.get("pillar"), "capabilities": p.get("items", [])[:6]}

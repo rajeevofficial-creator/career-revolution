@@ -94,3 +94,40 @@ def decrypt_value(ciphertext: str) -> str:
 def mask_password(plaintext: str) -> str:
     """Returns '••••••••' if the value is set, empty string otherwise."""
     return "••••••••" if plaintext else ""
+
+
+# ── Encryption at rest for a column, transparent to every reader ─────────────
+from sqlalchemy.types import Text as _Text, TypeDecorator as _TypeDecorator
+
+#: Every Fernet token starts with this (version byte 0x80, base64url).
+_FERNET_PREFIX = "gAAAAA"
+
+
+class EncryptedText(_TypeDecorator):
+    """
+    A string column stored Fernet-encrypted and read back as plaintext.
+
+    Portal account passwords were stored in plaintext (`auto_apply_accounts.
+    password`, 2026-12-01), readable by anything with the database file. Readers
+    — playbooks, the accounts list, the log masker — still see plaintext, so
+    nothing that uses the value had to change. A value that is not a Fernet token
+    is a row written before encryption and is returned as it is until the
+    backfill (`scripts/encrypt_portal_passwords.py`) re-saves it.
+    """
+    impl = _Text
+    cache_ok = True
+
+    def process_bind_param(self, value, dialect):
+        if value is None or value == "" or str(value).startswith(_FERNET_PREFIX):
+            return value
+        return encrypt_value(str(value))
+
+    def process_result_value(self, value, dialect):
+        if value and str(value).startswith(_FERNET_PREFIX):
+            plain = decrypt_value(value)
+            return plain if plain else value
+        return value
+
+
+def is_encrypted_at_rest(raw: str) -> bool:
+    return bool(raw) and str(raw).startswith(_FERNET_PREFIX)

@@ -720,32 +720,20 @@
                                     <div class="collapse show" id="autoApplySettingsCollapse">
                                         <div id="autoApplySettingsAlert" class="alert alert-info py-2 small mb-3" style="display:none;"></div>
 
-                                        <!-- AI Provider -->
-                                        <p class="small text-muted text-uppercase fw-bold mb-2">
-                                            <i class="fas fa-brain me-1"></i>AI Provider
-                                        </p>
-                                        <div class="d-flex gap-2 mb-3">
-                                            <button type="button" id="providerGemini"
-                                                class="btn btn-sm flex-fill provider-btn active"
-                                                onclick="selectLLMProvider('gemini')"
-                                                style="border: 2px solid #4285f4; color:#4285f4; background:#fff;">
-                                                <img src="https://www.gstatic.com/lamda/images/gemini_sparkle_v002_d4735304ff6292a690345.svg" height="14" style="vertical-align:middle; margin-right:4px;" onerror="this.style.display='none'">
-                                                Gemini
-                                            </button>
-                                            <button type="button" id="providerClaude"
-                                                class="btn btn-sm flex-fill provider-btn"
-                                                onclick="selectLLMProvider('claude')"
-                                                style="border: 2px solid #ccc; color:#888; background:#fff;">
-                                                <i class="fas fa-robot me-1"></i>Claude
-                                            </button>
+                                        <p class="small text-muted mb-3"><i class="fas fa-brain me-1"></i>AI routing is fixed: DeepSeek for text, Gemini for screenshots only.</p>
+                                        <div class="form-check form-switch small mb-3">
+                                            <input class="form-check-input" type="checkbox" id="aaRevealConsent" onchange="setPasswordRevealConsent(this.checked)">
+                                            <label class="form-check-label text-muted" for="aaRevealConsent">Let me see my saved passwords here (encrypted at rest; shown only when I click the eye)</label>
                                         </div>
-                                        <input type="hidden" id="aaLlmProvider" value="gemini">
-                                        <div id="providerApiKeyHint" class="alert alert-warning py-1 small mb-3" style="display:none;">
-                                            <i class="fas fa-key me-1"></i>Make sure <code>ANTHROPIC_API_KEY</code> is set in your <code>.env</code> file to use Claude.
-                                        </div>
+                                        <input type="hidden" id="aaLlmProvider" value="">
 
                                         <!-- LinkedIn -->
-                                        <p class="small text-muted text-uppercase fw-bold mb-2">LinkedIn</p>
+                                        <div class="d-flex justify-content-between align-items-center mb-2">
+                                            <p class="small text-muted text-uppercase fw-bold mb-0">LinkedIn</p>
+                                            <button type="button" class="btn btn-xs btn-outline-info py-0 px-2 extra-small" id="aaTestLinkedinBtn" onclick="testLinkedInLogin()" title="Sign in to LinkedIn with the saved credentials now">
+                                                <i class="fas fa-plug me-1"></i>Test LinkedIn Login
+                                            </button>
+                                        </div>
                                         <div class="mb-2">
                                             <input type="url" class="form-control form-control-sm bg-light border-0" id="aaLinkedinUrl" placeholder="LinkedIn Profile URL (e.g. linkedin.com/in/...)">
                                         </div>
@@ -756,12 +744,14 @@
                                             <div class="col-6">
                                                 <div class="input-group input-group-sm">
                                                     <input type="password" class="form-control bg-light border-0" id="aaLinkedinPass" placeholder="Password" autocomplete="new-password">
-                                                    <button class="btn btn-light border-0 text-muted" type="button" onclick="toggleInputPassword('aaLinkedinPass', this)" title="Show/Hide Password">
+                                                    <button class="btn btn-light border-0 text-muted" type="button" onclick="toggleInputPassword('aaLinkedinPass', this)" title="Show the saved password, or what you type">
                                                         <i class="fas fa-eye small"></i>
                                                     </button>
                                                 </div>
                                             </div>
                                         </div>
+
+                                        <div id="aaLinkedinTestResult" class="alert py-2 small mb-3" style="display:none;"></div>
 
                                         <!-- Email -->
                                         <div class="d-flex justify-content-between align-items-center mb-2">
@@ -777,7 +767,7 @@
                                             <div class="col-6">
                                                 <div class="input-group input-group-sm">
                                                     <input type="password" class="form-control bg-light border-0" id="aaEmailPass" placeholder="Password" autocomplete="new-password">
-                                                    <button class="btn btn-light border-0 text-muted" type="button" onclick="toggleInputPassword('aaEmailPass', this)" title="Show/Hide Password">
+                                                    <button class="btn btn-light border-0 text-muted" type="button" onclick="toggleInputPassword('aaEmailPass', this)" title="Show the saved password, or what you type">
                                                         <i class="fas fa-eye small"></i>
                                                     </button>
                                                 </div>
@@ -785,14 +775,6 @@
                                         </div>
                                         <div id="aaEmailTestResult" class="alert py-2 small mb-3" style="display:none;"></div>
 
-                                        <div class="d-flex gap-2 mb-4">
-                                            <button type="button" class="btn btn-sm btn-primary flex-grow-1" onclick="saveAutoApplySettings()">
-                                                <i class="fas fa-lock me-2"></i>Save Credentials &amp; Defaults
-                                            </button>
-                                            <button type="button" class="btn btn-sm btn-outline-danger" onclick="clearAutoApplyCredentials('all')" title="Reset / Clear Saved Passwords">
-                                                <i class="fas fa-undo me-1"></i>Reset Passwords
-                                            </button>
-                                        </div>
 
                                         <!-- Standard Portal Questionnaire Defaults -->
                                         <div class="border rounded p-2 mb-4 bg-light bg-opacity-50">
@@ -823,52 +805,64 @@
                                                 </div>
                                                 <div class="col-4">
                                                     <label class="extra-small text-muted fw-semibold">How Did You Hear?</label>
-                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSource" value="LinkedIn">
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSource" placeholder="e.g. LinkedIn">
                                                 </div>
                                             </div>
                                             <div class="row g-2 mb-2">
                                                 <div class="col-4">
                                                     <label class="extra-small text-muted fw-semibold">Notice (Dropdown)</label>
-                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefNoticeDropdown" value="2 Months">
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefNoticeDropdown" placeholder="e.g. 3 Months">
                                                 </div>
                                                 <div class="col-8">
                                                     <label class="extra-small text-muted fw-semibold">Notice Period (Text Note)</label>
-                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefNoticeText" value="2 months (can be mutually decided)">
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefNoticeText" placeholder="e.g. 3 months, negotiable">
                                                 </div>
                                             </div>
                                             <div class="row g-2 mb-2">
                                                 <div class="col-7">
                                                     <label class="extra-small text-muted fw-semibold">Salary Statement (Blank unless required)</label>
-                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSalaryStmt" value="Aligned to market as per the role">
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSalaryStmt" placeholder="Only if a form requires it">
                                                 </div>
                                                 <div class="col-5">
                                                     <label class="extra-small text-muted fw-semibold">Salary Range (CHF)</label>
-                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSalaryRange" value="200,000 - 250,000">
+                                                    <input type="text" class="form-control form-control-sm bg-white" id="aaDefSalaryRange" placeholder="e.g. 120,000 - 140,000">
                                                 </div>
                                             </div>
                                             <div class="row g-2">
                                                 <div class="col-4">
                                                     <label class="extra-small text-muted fw-semibold">CH Work Auth</label>
                                                     <select class="form-select form-select-sm bg-white" id="aaDefWorkAuth">
-                                                        <option value="Yes" selected>Yes (Permit C)</option>
+                                                        <option value="">— not answered —</option>
+                                                        <option value="Yes">Yes</option>
                                                         <option value="No">No</option>
                                                     </select>
                                                 </div>
                                                 <div class="col-4">
                                                     <label class="extra-small text-muted fw-semibold">Need Sponsorship?</label>
                                                     <select class="form-select form-select-sm bg-white" id="aaDefSponsorship">
-                                                        <option value="No" selected>No</option>
+                                                        <option value="">— not answered —</option>
+                                                        <option value="No">No</option>
                                                         <option value="Yes">Yes</option>
                                                     </select>
                                                 </div>
                                                 <div class="col-4">
                                                     <label class="extra-small text-muted fw-semibold">Prior Employee?</label>
                                                     <select class="form-select form-select-sm bg-white" id="aaDefPriorEmp">
-                                                        <option value="No" selected>No</option>
+                                                        <option value="">— not answered —</option>
+                                                        <option value="No">No</option>
                                                         <option value="Yes">Yes</option>
                                                     </select>
                                                 </div>
                                             </div>
+                                        </div>
+
+                                        <div class="d-flex gap-2 mb-4">
+                                            <button type="button" class="btn btn-sm btn-primary flex-grow-1" onclick="saveAutoApplySettings()">
+                                                <i class="fas fa-lock me-2"></i>Save Credentials &amp; Questionnaire
+                                            </button>
+                                            <button type="button" class="btn btn-sm btn-outline-danger" onclick="clearAutoApplyCredentials('all')" title="Reset / Clear Saved Passwords">
+                                                <i class="fas fa-undo me-1"></i>Reset Passwords
+                                            </button>
                                         </div>
 
                                         <!-- Portal Accounts Created -->

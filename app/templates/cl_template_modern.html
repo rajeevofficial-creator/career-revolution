@@ -118,13 +118,13 @@
     <div class="date">{{ date }}</div>
 
     <div class="recipient">
-        <strong>To:</strong><br>
-        Hiring Team<br>
+        <strong>{{ labels.to }}</strong><br>
+        {{ labels.team }}<br>
         {{ company }}
     </div>
 
     <div class="subject">
-        RE: Application for {{ job_title }}
+        {{ labels.subject }} {{ job_title }}
     </div>
 
     <div class="content">
@@ -132,7 +132,7 @@
     </div>
 
     <div class="closing">
-        Sincerely,<br>
+        {{ labels.closing }}<br>
         <div class="signature">{{ name }}</div>
     </div>
 </body>

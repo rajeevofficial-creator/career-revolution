@@ -419,6 +419,25 @@ Rules, in `app/services/portal_answers.py`:
   verifications. A Swiss Re run opened a Lonza password-reset link.
 - **Passwords never reach the stored log.** A listener on
   `JobApplication.auto_apply_log` masks them on every write.
+- **A question with no text is identified by its options.**
+  `question_implied_by_options()`: a radio group labelled weiblich / männlich /
+  divers *is* the gender question in any language. Stämpfli's form had no
+  legend, the guard saw an empty question and never ran, and the model ticked
+  "weiblich" while its own reason said "männlich" — **submitted** (2026-11-30).
+  When the profile answers the question and the model points at the wrong
+  option, the filler ticks the option the profile names; with no profile value it
+  ticks nothing.
+- **Reading the question label must never switch a guard off.** The label read
+  is defensive: a short or failed read leaves what it has; a blank question
+  silently disables every personal-fact guard.
+- **Education level is a claim on the ISCED 2011 scale.** `isced_level()` maps
+  the profile's degrees and the portal's options onto UNESCO's levels (Bachelor
+  6, Master/MBA 7, Doctorate 8 …); `education_target_level()` answers a row with
+  the level of the degree whose institution that row names, or the only level the
+  profile holds — **never a guess across several degrees**, because overstating a
+  degree is as false as understating it. EY #34 went out with three rows of "High
+  School Diploma/GED" for a Bachelor of Engineering and an MBA: the apply data
+  carried no education at all. It now carries `education`.
 
 ### 0.14 Know the portal: platform, tenant, playbook
 
@@ -459,6 +478,19 @@ by the LLM on every page.
    submitted applications and employer e-mail evidence ("Confirmed by email: …"
    in `intervention_message`). A label written by hand or by an agent's notes is
    a claim; the mode shown in the UI must be reproducible from the database.
+8. **A submission is recognised in the posting's language.**
+   `orchestrator.SUBMISSION_CONFIRMED_PHRASES` is the one table (EN/DE formal and
+   informal/FR/IT), read over the **whole** body — a confirmation is often a
+   toast at the end of the DOM, over the still-visible form. Two drifted copies
+   (English plus one formal German phrase) recorded Stämpfli's submitted
+   application as needing attention.
+9. **A listing site serves one ad under a path per language.** jobs.ch is
+   `/vacancies/`, `/stellenangebote/`, `/offres-emplois/` …
+   (`consolidator_resolver._JOBS_CH_DETAIL_SEGMENTS`); only the English path was
+   parsed, so a German link handed over by job-room never resolved.
+10. **The probe uses the orchestrator's per-run state.** `ApplyOrchestrator`
+    initialises it in `__init__` (`_reset_run_state()`); the probe calls
+    `_handle_auth()` without `run()` and crashed on EY.
 
 Platforms without a playbook use the generic orchestrator path. Add a platform
 by adding its identity rules and a playbook — never a `"x" in page.url` branch.
@@ -494,6 +526,40 @@ Rules:
 - **Domain vocabulary is data, not a default.** Synonym families
   (`TITLE_SYNONYMS`) may exist for any field, but they are *looked up* from the
   user's own titles, never *substituted* for them.
+- **Questionnaire defaults are policies, never facts.** One table,
+  `app/services/portal_defaults.py`, read by the settings API and the apply agent.
+  Two copies had defaulted every user to Swiss work authorisation, "Permit C",
+  a two-month notice period and one user's salary range; the HTML and JS also
+  pre-filled those values. Every personal answer is blank until the user saves it.
+- **One fact, one owner — gender and salutation live on the profile.** The
+  questionnaire reads and writes `UserProfile.gender/.salutation`; it used to keep
+  a second, empty copy, so the user's choice "did not save" while the agent read
+  the profile (2026-12-01).
+- **A stored secret is shown only to its owner, on request, with consent.**
+  `AutoApplySettingsResponse` has no field that could carry a password (it used
+  to return both decrypted on every page load). The owner keeps their passwords
+  here and asked to see them, so the eye icon calls
+  `GET /auto-apply/settings/password/{linkedin|email}` — authenticated,
+  owner-scoped, `Cache-Control: no-store` — and only after a recorded consent
+  (`auto_apply_credentials.password_reveal_consent_at`, given once in a prompt or
+  the settings switch, withdrawable). Portal account passwords follow the same
+  consent in `GET /auto-apply/accounts`.
+- **Every stored password is encrypted at rest.** `auto_apply_accounts.password`
+  was plaintext; it is now `EncryptedText` (`app/utils/security.py`), written
+  Fernet-encrypted and read back as plaintext, so no reader changed. Backfill:
+  `scripts/encrypt_portal_passwords.py` (dry run; `--apply` backs up first).
+- **A password is verified the moment it is stored.** A new LinkedIn password
+  starts a background sign-in check (`POST /linkedin/verify-login`, state
+  `checking`), and the panel polls `/linkedin/status` and shows the verdict
+  inline in about 20–30 s; a new e-mail password is tested over IMAP during the
+  save and the result returned in `email_status`. The banner is for faults that
+  need someone (`email_login`, `linkedin_session`), not for routine confirmation.
+  A save that changed nothing says so (`linkedin_status: unchanged_rejected`)
+  rather than claiming a sign-in started.
+- **LinkedIn credentials change only through `save_credentials`.** The settings
+  endpoint wrote the session row directly, leaving a "password rejected" state, so
+  a corrected password was never tried. A real change now sets
+  `credentials_changed` and triggers a fetch immediately.
 - **The target field may hold a whole headline.** `profile_governance.target_titles()`
   is the only reader: it keeps segments that state a level or a role noun and
   drops tags ("Swiss C-Permit", "ServiceNow & SAP S/4HANA"), which had become
@@ -534,6 +600,21 @@ Rules (`agents/job_preparation_agent.py`):
    findings — refined, then `needs_review` if they survive. Thresholds were
    calibrated on every stored letter: duplicate = token overlap ≥ 0.45 (the only
    pair above 0.35 was the real Brack duplicate at 0.48).
+8. **Everything around the letter speaks the letter's language.**
+   `app/services/text_language.py` (deterministic, model-free) holds
+   salutations, labels ("An: / Bewerbung als / Freundliche Grüsse") and month
+   names as data. The **letter body** is the authority on its language
+   (`align_salutation`), not the posting — Stämpfli's stored posting was a
+   305-character snippet and its German letter opened "Dear Hiring Manager,".
+   A named contact gets a gender-neutral greeting (§0.13). The labels are decided
+   once, in `pdf_service.create_cl_pdf`, where both render paths meet.
+9. **The grounding gate knows one instrument under several names.**
+   `claim_grounding.CREDENTIAL_EQUIVALENTS` (GDPR = DSGVO = RGPD …) is strict
+   equivalence only — Switzerland's revDSG is a different law and is not listed.
+   Without it, German letters citing the candidate's real GDPR work as "DSGVO"
+   were held as ungrounded.
+10. **No "N/A" on a CV.** A missing field is omitted from the markdown CV as
+    from the PDF (§0.15).
 
 ### 0.17 One seniority scale — the standard tiers
 
@@ -564,6 +645,15 @@ somewhere else.
   below is the discipline-only band; **two or more tiers below is ineligible**
   ("Seniority mismatch") — the rule that would have stopped EY "Tax Consultant
   (Graduate)" reaching a director's queue.
+- **A target title's function words are not a discipline.** "Head **of** IT"
+  made "of" a discipline token, so every "Head of <anything>" scored as the right
+  field and level (supplier innovation, logistics, compliance at 98).
+  `TITLE_FUNCTION_WORDS` (multilingual) are dropped before matching.
+- **Titles are text.** `clean_job_title()` strips markup and entities at ingest
+  for every source — job-room embeds its search highlighting
+  (`<em>Head</em> Global <em>IT</em>`), 1,597 rows were stored that way, and a
+  title flows into the CV, the letter and the role-name check. Backfill:
+  `scripts/clean_job_titles.py`.
 - **Measure before you change it.** Any edit to these rules is diffed old-vs-new
   over the whole catalogue (tier transitions with examples) before it ships. The
   consolidation moved 732 of 15,024 jobs (95.1% unchanged) and surfaced the
@@ -640,8 +730,8 @@ The central command hub summarizing profile status, quick controls, preferences,
   - Monthly Salary Expectation (in CHF/USD)
 * **Auto-Application Credentials Settings**:
   - **AI Provider**: fixed, not selectable — **DeepSeek** for all text work,
-    **Gemini** for vision only (§0.6). Any provider dropdown still rendered here
-    is legacy UI pending removal; the backend ignores it.
+    **Gemini** for vision only (§0.6). The legacy Gemini/Claude toggle was removed
+    on 2026-12-01; the panel states the routing instead.
   - **LLM budget today**: calls used and refused per provider against the
     200/day cap, from `GET /system/issues`.
   - **LinkedIn Credentials**: Encrypted storage of LinkedIn login credentials for Easy Apply.
@@ -764,6 +854,31 @@ Authenticated LinkedIn job sourcing plus profile optimization.
 * **URL Detection**: Auto-detects and extracts LinkedIn profile handles from uploaded resumes.
 * **Profile Optimization**: Evaluates profile headline, summary, and experience sections; suggests improvements tailored to target roles.
 * **Status Monitor**: Displays extraction status, profile completeness, and last sync timestamp.
+* **Runs on its own, daily** (`_linkedin_daily_fetch_loop`, decision in the pure
+  `linkedin_browser.scheduled_fetch_verdict`). Until 2026-12-01 LinkedIn fetched
+  only on a button click; the last fetch was 13 Nov, the one before in August,
+  and nothing said so.
+* **Silence is a banner.** A session that is not authenticated raises
+  `linkedin_session` (set in `_record_session_state`, the one place that records
+  state); no successful fetch for `LINKEDIN_STALE_AFTER_DAYS` (3) raises
+  `linkedin_stale`. Both clear themselves on recovery.
+* **A rejected password is never retried** until the credentials change
+  (`credentials_rejected()`, multilingual phrases as data); any other failed
+  sign-in waits 24 h. Repeated failed logins are how an account gets locked.
+  The agent signs in with stored credentials only; nobody else types them.
+* **Saving settings does not invalidate an unchanged session.**
+  `save_credentials` compares before resetting, and a real change sets
+  `session_state = credentials_changed` — never `is_valid=False` beside an
+  "authenticated" state.
+* **The session cookie is the evidence of a sign-in**, not the URL: LinkedIn
+  renders the feed in place while the address still reads `/login/`, and a
+  successful sign-in passes through `/checkpoint/lg/login-submit`. Success =
+  the `li_at` cookie (`_has_session_cookie`) or a settled signed-in URL; a
+  successful sign-in records `authenticated` immediately.
+* **Wait for the outcome, then keep the evidence.** After submit the sign-in
+  waits (≤ 20 s) for the page to leave `/login` or show an error, and an
+  unrecognised outcome is saved as a screenshot plus the page's message under
+  `uploads/<user>/linkedin/` — never the git-tracked `scratch/` folder (§0.11).
 * **Known gap**: card extraction is selector-fragile; verify against live LinkedIn when
   fetches return unexpectedly few jobs or empty locations.
 
@@ -859,6 +974,21 @@ venv\Scripts\python.exe run.py
   fails to bind while `/health` still answers — from the **old** code. After a
   restart, check the listener's PID changed (`netstat -ano | findstr :8010`)
   before claiming the new code is live. Observed 2026-11-30.
+* **A watchdog keeps the server up.** `autostart_backend.ps1` (started at logon
+  via `start_backend_hidden.vbs`) relaunches `run.py` within 10 s whenever port
+  8010 is free, logging to `autostart_server.log`. To restart, stop the listening
+  process and let the watchdog relaunch it with the code on disk; a second
+  `run.py` started by hand fails to bind while the watchdog's copy answers.
+* **Heavy work never runs on the server's event loop.** `app/services/isolated.run_isolated(work)`
+  gives `work(db)` its own loop, thread and DB session. The job-room fast lane
+  re-aligned every user's matches on the loop 25 s after each start and every
+  30 min, and `/health` timed out for the duration (2026-12-01). The fast lane,
+  the twice-daily refresh and every LinkedIn browser call go through it;
+  `tests/test_event_loop_isolation.py` fails if a loop awaits that work inline.
+* **Scripts load `.env` by explicit path.** `load_dotenv()` searches from the
+  *script's* directory, not the working directory; a helper run from elsewhere
+  silently gets no `SECRET_KEY` and mints tokens the server rejects (401). Use
+  `load_dotenv(os.path.join(ROOT, ".env"))`.
 * **Frontend & Backend Base URL**: `http://localhost:8010`
 * **Swagger API Docs**: `http://localhost:8010/docs`
 
@@ -1492,6 +1622,22 @@ set rather than an error — the failure mode is always a blank screen.
 - **`SECRET_KEY` has two sources of truth.** `auth.py` reads `os.getenv` at
   import and ignores `settings.secret_key`, falling back to the dev default
   committed in the repo. *(X1)*
+- **The biggest employers have never produced a job.** UBS, Google, ABB, SBB,
+  Logitech, Endress+Hauser, CERN, EPFL, the Federal Administration and the
+  Basel cantons are registered, active and score 90+, yet `max(first_seen_at)` is
+  NULL for every one: their career sites are Workday / SuccessFactors / custom
+  JS apps the generic crawler cannot read. `ats_identity` already recognises the
+  platforms for *applying*; listing needs ATS adapters (Workday CXS search API,
+  SuccessFactors job feed) added to the ingestion tier. 89% of new jobs in the
+  week to 2026-12-01 came from consolidators (job-room two thirds).
+- **Listing chains end at another listing.** job-room ads often point to
+  jobscout24 or jobwinner, which are listings too; they stop as
+  `[consolidator_unresolved]` (correct — nothing is filled) but cannot be applied
+  to. Following such a chain one more hop to the employer link is the fix.
+  2026-11-30 batch: Aebi Schmidt, Opacc, Loomis.
+- **Values a portal stores from an earlier run persist there.** EY's candidate
+  profile still holds the education level submitted on #34; the ISCED guard
+  corrects it on the next EY run, not retroactively.
 - **Matching is lexical, and its requirement vocabulary is one career.** The
   ontology's 22 capability labels match one user's competency matrix word for
   word, so a requirement outside it (market research, tax, clinical) is
@@ -1521,7 +1667,7 @@ set rather than an error — the failure mode is always a blank screen.
 venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-**921 tests** collected (2026-11-30: 917 passing; 2 known failures —
+**941 tests** collected (2026-11-30: all but the known failures below pass; 2 known failures —
 `test_market_intelligence::test_competency_gap_classification_and_apply_upgrades`
 and `test_posting_capture::...::test_single_dead_verdict_does_not_retire_on_first_strike`,
 both failing before the 2026-11-30 changes too — plus the 2 `test_e2e_pipeline.py` errors below).
@@ -1556,7 +1702,11 @@ The table lists the main suites:
 | `test_application_status.py` | 10 | §0.18: `closed` vs `rejected`; batch, inbox, apply 409, backfill, Prepare spends nothing on a dead posting |
 | `test_portal_answers.py` | 52 | §0.13 answers from the profile only; permit by nationality; probe oscillation guard; every PageState has a probe branch |
 | `test_portal_account_mode.py` | 8 | §0.14.7: account mode derived from evidence |
-| `test_hidden_widgets.py` | 10 | Native controls behind styled widgets; questions labelled in a preceding row |
+| `test_hidden_widgets.py` | 18 | Native controls behind styled widgets; questions labelled in a preceding row; a gender group identified by its options; each education row on its own ISCED level; a confirmation toast is success |
+| `test_settings_ownership.py` | 12 | Gender/salutation saved to the profile; no password in the settings payload; reveal only with consent, withdrawable; portal passwords encrypted at rest; LinkedIn and e-mail passwords verified when stored; no personal fact is a default |
+| `test_event_loop_isolation.py` | 2 | The server loop keeps answering during isolated CPU-heavy work; no background loop runs alignment, a crawl or LinkedIn inline |
+| `test_linkedin_flow.py` | 16 | LinkedIn scheduled daily; stale and failed sessions on the banner; rejected credentials never retried; unchanged credentials keep the session; evidence never in scratch/ |
+| `test_letter_language.py` | 8 | Letter salutation, labels and date in the letter's language; DSGVO grounded by GDPR, revDSG not; orchestrator run state outside run() |
 | `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
 
 `tests/test_e2e_pipeline.py` reports **2 errors under pytest and always has** —

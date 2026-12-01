@@ -317,3 +317,14 @@ async def test_the_prepare_time_probe_resolves_the_target_before_any_browser(
     assert res["status"] == "closed"
     db.refresh(jr_application)
     assert jr_application.status == "closed"
+
+
+def test_a_german_jobs_ch_link_is_resolved():
+    """Stämpfli #37 (2026-11-30): job-room handed over
+    jobs.ch/de/stellenangebote/detail/<id>; only /vacancies/detail/ was parsed,
+    so the application stopped as unresolved."""
+    from app.services.consolidator_resolver import _JOBS_CH_ID_RE
+    ad = "75cc32b9-6fa4-4aa0-a663-ae517dd09ca4"
+    for path in ("en/vacancies", "de/stellenangebote", "fr/offres-emplois"):
+        m = _JOBS_CH_ID_RE.search(f"https://www.jobs.ch/{path}/detail/{ad}/?utm_source=job-room.ch")
+        assert m and m.group(1) == ad, path

@@ -61,13 +61,16 @@ class PDFService:
         """Helper to create a Cover Letter PDF from the modern template."""
         # Convert content from markdown to HTML for proper PDF rendering
         raw_content = context.get('content', '')
+        # The labels around the letter follow the letter's own language: a German
+        # letter was framed by "To: / RE: Application for / Sincerely," and an
+        # English date (2026-11-30). Decided here, where both render paths meet.
+        from datetime import datetime
+        from app.services.text_language import detect_language, letter_labels, format_letter_date
+        language = context.get('language') or detect_language(raw_content)
+        context['labels'] = letter_labels(language)
+        context['date'] = format_letter_date(language, datetime.now())
         if raw_content:
             context['content'] = markdown.markdown(raw_content)
-
-        # Add basic formatting like today's date if not present
-        if 'date' not in context:
-            from datetime import datetime
-            context['date'] = datetime.now().strftime("%B %d, %Y")
             
         html = await self.render_html("cl_template_modern.html", context)
         return await self.generate_pdf(html, output_path)

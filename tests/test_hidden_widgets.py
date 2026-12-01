@@ -185,3 +185,125 @@ async def test_the_model_is_shown_a_selects_options(brack_page):
     ctx = BaseAgent.fields_to_context_string(None, fields)
     line = next(l for l in ctx.splitlines() if "Engineering-Teams" in l)
     assert "options=[" in line and "5+ Teams / >20 Personen" in line, line
+
+
+# Stämpfli CVdropper, captured 2026-11-30: three radios, each inside its own
+# <label>, no legend and no question text anywhere in the group.
+CVDROPPER_GENDER = """
+<label class="mt-female"><input type="radio" id="CVdropperSexID-F" name="CVdropperSexID" value="1"> weiblich</label>
+<label class="mt-male"><input type="radio" id="CVdropperSexID-M" name="CVdropperSexID" value="2"> männlich</label>
+<label class="mt-divers"><input type="radio" id="CVdropperSexID-D" name="CVdropperSexID" value="0"> divers</label>
+"""
+
+
+@pytest.mark.parametrize("profile_gender,expected", [("Male", "CVdropperSexID-M"), ("Female", "CVdropperSexID-F")])
+async def test_a_gender_group_without_a_question_follows_the_profile(profile_gender, expected):
+    """The model ticked index 2 ('weiblich') while its reason said 'männlich';
+    the group had no question text, so the profile guard never ran. The
+    application was submitted that way."""
+    from playwright.async_api import async_playwright
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(CVDROPPER_GENDER)
+        fields = json.loads(await page.evaluate(_DOM_EXTRACT_JS))
+        wrong = next(f for f in fields if f.get("label", "").strip() == ("weiblich" if profile_gender == "Male" else "männlich"))
+        log = []
+        await FormFiller(llm=None)._execute_action(
+            page, {"action": "CHECK", "element_id": str(wrong["id"]), "value": "", "reason": "Gender: male (männlich)"},
+            {"gender": profile_gender}, log)
+        checked = await page.evaluate("() => (document.querySelector('input[name=CVdropperSexID]:checked') || {}).id || null")
+        await browser.close()
+    assert checked == expected, f"profile {profile_gender} but ticked {checked}: {log}"
+
+
+async def test_a_gender_group_is_left_empty_when_the_profile_has_no_gender():
+    """§0.13: a personal fact is never defaulted — not even to the model's pick."""
+    from playwright.async_api import async_playwright
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(CVDROPPER_GENDER)
+        fields = json.loads(await page.evaluate(_DOM_EXTRACT_JS))
+        log = []
+        await FormFiller(llm=None)._execute_action(
+            page, {"action": "CHECK", "element_id": str(fields[0]["id"]), "value": "", "reason": "model guess"}, {}, log)
+        checked = await page.evaluate("() => (document.querySelector('input[name=CVdropperSexID]:checked') || {}).id || null")
+        await browser.close()
+    assert checked is None, log
+
+
+def test_options_identify_the_question():
+    from app.services.portal_answers import question_implied_by_options
+    assert question_implied_by_options(["weiblich", "männlich", "divers"]) == "gender"
+    assert question_implied_by_options(["Herr", "Frau"]) == "salutation"
+    assert question_implied_by_options(["Ja", "Nein"]) is None
+    assert question_implied_by_options(["Zürich", "Bern"]) is None
+
+
+async def test_a_confirmation_toast_over_the_form_is_success():
+    """Stämpfli #37: 'Herzlichen Dank, Deine Daten wurden erfolgreich
+    übermittelt' appeared as a toast over the still-visible form; the run
+    re-read the form and recorded a submitted application as needing attention."""
+    from playwright.async_api import async_playwright
+    from agents.apply_engine.orchestrator import ApplyOrchestrator
+    filler = "".join(f"<p>Feld {i}: Beschreibung des Formulars und der Stelle.</p>" for i in range(200))
+    html = (f"<form>{CVDROPPER_GENDER}{filler}<button disabled>Jetzt bewerben</button></form>"
+            "<div class='toast'>Herzlichen Dank, Deine Daten wurden erfolgreich übermittelt. "
+            "Du kannst diese Seite nun schliessen.</div>")
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(html)
+        ok = await ApplyOrchestrator.__new__(ApplyOrchestrator)._check_success(page)
+        await browser.close()
+    assert ok
+
+
+def test_submission_confirmed_in_each_language():
+    from agents.apply_engine.orchestrator import is_submission_confirmed
+    for t in ("merci pour votre candidature", "vielen dank für deine bewerbung",
+              "grazie per la sua candidatura", "thank you for your application"):
+        assert is_submission_confirmed(t), t
+    assert not is_submission_confirmed("bitte füllen sie alle pflichtfelder aus")
+
+
+EDU_OPTS = ["Please select", "High School Diploma/GED (±11 years)", "Associate Degree (±14 years)",
+            "Bachelor's Degree (±16 years)", "Master's Degree (±18 years)", "Doctorate (±21 years)"]
+EDUCATION = [{"degree": "Digital Excellence Diploma", "institution": "IMD Lausanne"},
+             {"degree": "MBA", "institution": "Copenhagen Business School"},
+             {"degree": "Bachelors of Engineering", "institution": "Pune University, India"}]
+
+
+def _edu_row(n, school):
+    opts = "".join(f"<option>{o}</option>" for o in EDU_OPTS)
+    return (f'<div class="row"><div class="form-group"><label for="s{n}">School / University</label>'
+            f'<input id="s{n}" value="{school}"></div><div class="form-group"><label for="d{n}">Degree</label>'
+            f'<select id="d{n}">{opts}</select></div></div>')
+
+
+async def test_each_education_row_states_its_own_degree_level():
+    """EY #34 (submitted 2026-11-30): three education rows went out as
+    'High School Diploma/GED' for a Bachelor of Engineering and an MBA."""
+    from playwright.async_api import async_playwright
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True)
+        page = await browser.new_page()
+        await page.set_content(_edu_row(1, "Copenhagen Business School") + _edu_row(2, "Pune University"))
+        fields = json.loads(await page.evaluate(_DOM_EXTRACT_JS))
+        log = []
+        for sel in ("d1", "d2"):
+            fid = await page.evaluate(f"() => document.getElementById('{sel}').getAttribute('data-cr-id')")
+            await FormFiller(llm=None)._execute_action(
+                page, {"action": "SELECT", "element_id": str(fid), "value": "High School Diploma/GED (±11 years)",
+                       "reason": "closest existing selection"}, {"education": EDUCATION}, log)
+        got = await page.evaluate("() => ['d1','d2'].map(i => { const s = document.getElementById(i); return s.options[s.selectedIndex].text; })")
+        await browser.close()
+    assert got == ["Master's Degree (±18 years)", "Bachelor's Degree (±16 years)"], (got, log)
+
+
+def test_an_education_level_is_never_guessed_across_degrees():
+    from app.services.portal_answers import education_target_level
+    assert education_target_level(EDUCATION, "High School Diploma/GED") is None
+    assert education_target_level(EDUCATION, "MBA") == 7
+    assert education_target_level([{"degree": "BSc Computer Science"}], "High School") == 6

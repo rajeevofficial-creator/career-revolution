@@ -205,6 +205,7 @@ def startup_event():
         loop.create_task(_social_scheduled_publishing_loop())
         loop.create_task(_job_room_fast_lane_sync_loop())
         loop.create_task(_twice_daily_productive_sources_sync_loop())
+        loop.create_task(_linkedin_daily_fetch_loop())
         loop.create_task(_inbox_email_monitor_loop())
     except Exception as e:
         logger.debug(f"Could not schedule background loops: {e}")
@@ -248,6 +249,49 @@ async def _inbox_email_monitor_loop():
         finally:
             db.close()
         await asyncio.sleep(600)  # Re-scan every 10 minutes
+
+
+async def _linkedin_daily_fetch_loop():
+    """
+    Daily LinkedIn fetch for every user with a stored session or credentials.
+    LinkedIn used to run only on a button click and produced nothing for 18
+    days with no warning (2026-12-01). Fetching applies the same Stage 3/4
+    alignment as the Job Finder (§5 invariant 14). A failed sign-in waits 24 h
+    before the next attempt; a fetch older than LINKEDIN_STALE_AFTER_DAYS raises
+    `linkedin_stale` on the banner, and a successful one resolves it.
+    """
+    from app.models.database import SessionLocal, LinkedInSession
+    from app.services.linkedin_browser import scheduled_fetch_verdict, LINKEDIN_STALE_AFTER_DAYS
+    from app.services.system_issues import raise_issue, resolve_issue
+
+    await asyncio.sleep(180)
+    while True:
+        db = SessionLocal()
+        try:
+            for row in db.query(LinkedInSession).all():
+                due, stale = scheduled_fetch_verdict(row, datetime.utcnow())
+                if due:
+                    try:
+                        uid = row.user_id
+                        ok, msg, n = await run_linkedin_isolated(lambda s: _li_browser.fetch_jobs(s, uid))
+                        logger.info(f"[LinkedIn daily] user {row.user_id}: ok={ok} new={n} — {msg[:120]}")
+                    except Exception as e:
+                        logger.warning(f"[LinkedIn daily] user {row.user_id} failed: {e}")
+                    db.refresh(row)
+                    due, stale = scheduled_fetch_verdict(row, datetime.utcnow())
+                if stale:
+                    last = row.last_fetch_at.strftime("%Y-%m-%d") if row.last_fetch_at else "never"
+                    raise_issue(db, "linkedin_stale", "No new LinkedIn jobs",
+                                f"The last successful LinkedIn fetch was {last} (more than "
+                                f"{LINKEDIN_STALE_AFTER_DAYS} days ago). {row.session_message or ''}"[:480])
+                else:
+                    resolve_issue(db, "linkedin_stale")
+                db.commit()
+        except Exception as e:
+            logger.debug(f"[LinkedIn daily] check failed: {e}")
+        finally:
+            db.close()
+        await asyncio.sleep(3600)
 
 
 async def _twice_daily_productive_sources_sync_loop():
@@ -313,12 +357,61 @@ async def _twice_daily_productive_sources_sync_loop():
         if should_run:
             try:
                 logger.info("[Twice-Daily Refresh] 12h interval elapsed — starting productive sources capture (free, 0 LLM calls)...")
-                code = await wc.run(productive_only=True)
+                code = await run_isolated(lambda _db: wc.run(productive_only=True))
                 logger.info(f"[Twice-Daily Refresh] Finished with exit code {code}")
             except Exception as e:
                 logger.warning(f"[Twice-Daily Refresh] Run encountered an error: {e}")
 
         await asyncio.sleep(1800)  # Re-check every 30 minutes
+
+
+async def _job_room_fast_lane_once(db) -> None:
+    """One fast-lane pass. Runs in its own thread, loop and session."""
+    from app.services.ingestion_service import IngestionService
+    from app.services.posting_capture import DATE_EXACT, DATE_ESTIMATED
+    from agents.job_search_agent.job_finder_agent import JobFinderAgent, clean_job_title
+    jr_source = (db.query(JobSource)
+                 .filter(JobSource.url.ilike("%job-room.ch%"), JobSource.is_active == True).first())
+    if not jr_source:
+        return
+    raw_results = await IngestionService()._ingest_job_room(location="Switzerland", keyword="")
+    if not raw_results:
+        return
+    finder = JobFinderAgent(db)
+    now = datetime.utcnow()
+    urls = [r.url for r in raw_results if r.url]
+    # One query for every posting, not one per posting (§0.4).
+    existing_by_url = {j.application_url: j for j in
+                       db.query(JobOpportunity).filter(JobOpportunity.application_url.in_(urls)).all()} if urls else {}
+    new_cnt = 0
+    for r in raw_results:
+        if not r.url:
+            continue
+        existing = existing_by_url.get(r.url)
+        if not existing:
+            meta = finder._detect_job_metadata(r.title or "", r.description or r.snippet or "")
+            db.add(JobOpportunity(
+                user_id=None, source_id=jr_source.id,
+                title=clean_job_title(r.title)[:500] or "Unknown",
+                company=(r.company or "Swiss Employer (RAV Job-Room)")[:255],
+                location=(r.location or "Switzerland")[:255],
+                job_type=meta.get("job_type"), work_mode=meta.get("work_mode"),
+                experience_level=meta.get("experience_level"),
+                application_url=r.url, description=r.description or None, posted_at=r.posted_at,
+                date_confidence=DATE_EXACT if r.posted_at else DATE_ESTIMATED,
+                is_live=True, first_seen_at=now, last_seen_at=now,
+            ))
+            new_cnt += 1
+        else:
+            existing.last_seen_at = now
+            if r.description and len(r.description) > len(existing.description or ""):
+                existing.description = r.description
+    jr_source.jobs_last_run = len(raw_results)
+    jr_source.last_productive_at = now
+    db.commit()
+    for u in db.query(User).filter(User.is_active == True).all():
+        await finder.align_jobs_to_user(u.id)
+    logger.info(f"[Job-Room 30m Fast-Lane] Synced {len(raw_results)} postings ({new_cnt} new) & aligned to users")
 
 
 async def _job_room_fast_lane_sync_loop():
@@ -335,61 +428,12 @@ async def _job_room_fast_lane_sync_loop():
 
     await asyncio.sleep(25)
     while True:
-        db = SessionLocal()
         try:
-            jr_source = (
-                db.query(JobSource)
-                .filter(JobSource.url.ilike("%job-room.ch%"), JobSource.is_active == True)
-                .first()
-            )
-            if jr_source:
-                ingestor = IngestionService()
-                raw_results = await ingestor._ingest_job_room(location="Switzerland", keyword="")
-                if raw_results:
-                    finder = JobFinderAgent(db)
-                    now = datetime.utcnow()
-                    new_cnt = 0
-                    for r in raw_results:
-                        if not r.url:
-                            continue
-                        existing = db.query(JobOpportunity).filter(JobOpportunity.application_url == r.url).first()
-                        meta = finder._detect_job_metadata(r.title or "", r.description or r.snippet or "")
-                        if not existing:
-                            db.add(JobOpportunity(
-                                user_id=None,
-                                source_id=jr_source.id,
-                                title=(r.title or "Unknown")[:500],
-                                company=(r.company or "Swiss Employer (RAV Job-Room)")[:255],
-                                location=(r.location or "Switzerland")[:255],
-                                job_type=meta.get("job_type"),
-                                work_mode=meta.get("work_mode"),
-                                experience_level=meta.get("experience_level"),
-                                application_url=r.url,
-                                description=r.description or None,
-                                posted_at=r.posted_at,
-                                date_confidence=DATE_EXACT if r.posted_at else DATE_ESTIMATED,
-                                is_live=True,
-                                first_seen_at=now,
-                                last_seen_at=now,
-                            ))
-                            new_cnt += 1
-                        else:
-                            existing.last_seen_at = now
-                            if r.description and len(r.description) > len(existing.description or ""):
-                                existing.description = r.description
-                    jr_source.jobs_last_run = len(raw_results)
-                    jr_source.last_productive_at = now
-                    jr_source.maturity_level = "validated"
-                    db.commit()
-
-                    users = db.query(User).filter(User.is_active == True).all()
-                    for u in users:
-                        await finder.align_jobs_to_user(u.id)
-                    logger.info(f"[Job-Room 30m Fast-Lane] Synced {len(raw_results)} postings ({new_cnt} new) & aligned to users")
+            # Off the server loop (app/services/isolated.py): re-aligning every
+            # user here froze the whole app for the duration (2026-12-01).
+            await run_isolated(_job_room_fast_lane_once)
         except Exception as e:
             logger.debug(f"[Job-Room 30m Fast-Lane] Check skipped: {e}")
-        finally:
-            db.close()
         await asyncio.sleep(1800)  # Run every 30 minutes (1800 seconds)
 
 
@@ -2290,6 +2334,8 @@ async def admin_sync_sources_schedule(
 
 from app.services.linkedin_browser import LinkedInBrowserService as _LIBrowser
 _li_browser = _LIBrowser()
+from app.services.isolated import run_isolated  # heavy work never on the server loop
+from app.services.linkedin_browser import run_linkedin_isolated  # browser work never on the server loop
 
 class LinkedInConnectRequest(BaseModel):
     email: Optional[str] = None
@@ -2303,6 +2349,29 @@ class LinkedInSearchRequest(BaseModel):
     keyword: str = ""
     max_jobs: int = 50
     time_window: str = "r604800"  # "r86400" (Past 24h Fast-Lane) | "r604800" (Past 7 Days)
+
+@app.post("/linkedin/verify-login", status_code=202)
+async def linkedin_verify_login(
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Check the stored LinkedIn credentials now, in the background. Returns at once;
+    the page polls GET /linkedin/status until `session_state` is no longer
+    "checking" and shows the verdict inline — nobody watches a banner for minutes.
+    """
+    from app.models.database import LinkedInSession
+    row = db.query(LinkedInSession).filter(LinkedInSession.user_id == current_user.id).first()
+    if not row or not (row.linkedin_email_enc and row.linkedin_pw_enc):
+        raise HTTPException(status_code=400, detail="Save your LinkedIn e-mail and password first.")
+    # A check left "checking" by a restart is abandoned after 3 minutes, so it
+    # can never block the next one.
+    if row.session_state == "checking" and row.session_checked_at and             datetime.utcnow() - row.session_checked_at < timedelta(minutes=3):
+        return {"checking": True, "already_running": True}
+    _li_browser._record_session_state(db, current_user.id, "checking", "Checking the LinkedIn sign-in…")
+    asyncio.get_event_loop().create_task(_fetch_linkedin_after_credentials_change(current_user.id))
+    return {"checking": True}
+
 
 @app.get("/linkedin/status")
 async def linkedin_status(
@@ -2327,7 +2396,9 @@ async def linkedin_connect(
         if not session or not session.linkedin_email_enc or not session.linkedin_pw_enc:
             raise HTTPException(status_code=400, detail="No credentials provided or stored. Please enter your LinkedIn email and password.")
 
-    success, message = await _li_browser.login(db, current_user.id)
+    db.commit()
+    uid = current_user.id
+    success, message = await run_linkedin_isolated(lambda s: _li_browser.verify_login(s, uid))
     if not success:
         raise HTTPException(status_code=400, detail=message)
     return {"status": "connected", "message": message}
@@ -2360,9 +2431,9 @@ async def linkedin_fetch_jobs(
     db: Session = Depends(get_db),
 ):
     """Fetch 'Jobs for You' from LinkedIn using the stored session."""
-    success, message, new_count = await _li_browser.fetch_jobs(
-        db, current_user.id, fetch_source="jobs_for_you", time_window=time_window
-    )
+    uid = current_user.id
+    success, message, new_count = await run_linkedin_isolated(
+        lambda s: _li_browser.fetch_jobs(s, uid, fetch_source="jobs_for_you", time_window=time_window))
     if not success:
         raise HTTPException(status_code=400, detail=message)
     return {"status": "ok", "message": message, "new_jobs": new_count}
@@ -2392,22 +2463,17 @@ async def linkedin_search_jobs(
         res = await loop.run_in_executor(None, _li_browser.validate_linkedin_liveness, db, current_user.id, req.max_jobs or 100)
         return {"status": "ok", **res}
     if req.keyword == "__fast_lane_24h__":
-        success, message, new_count = await _li_browser.fetch_jobs(
-            db, current_user.id,
-            fetch_source="jobs_for_you",
-            time_window="r86400",
-        )
+        uid = current_user.id
+        success, message, new_count = await run_linkedin_isolated(
+            lambda s: _li_browser.fetch_jobs(s, uid, fetch_source="jobs_for_you", time_window="r86400"))
         if not success:
             raise HTTPException(status_code=400, detail=message)
         return {"status": "ok", "message": message, "new_jobs": new_count}
 
-    success, message, new_count = await _li_browser.fetch_jobs(
-        db, current_user.id,
-        keyword=req.keyword,
-        max_jobs=req.max_jobs,
-        fetch_source="search",
-        time_window=req.time_window or "r604800",
-    )
+    uid = current_user.id
+    success, message, new_count = await run_linkedin_isolated(
+        lambda s: _li_browser.fetch_jobs(s, uid, keyword=req.keyword, max_jobs=req.max_jobs,
+                                         fetch_source="search", time_window=req.time_window or "r604800"))
     if not success:
         raise HTTPException(status_code=400, detail=message)
     return {"status": "ok", "message": message, "new_jobs": new_count}
@@ -5150,24 +5216,7 @@ from app.models.schemas import (
 from app.utils.security import encrypt_value, decrypt_value, mask_password
 
 
-DEFAULT_PORTAL_QUESTIONNAIRE = {
-    # Personal facts are never defaulted; blank = the agent leaves the question for the user.
-    "salutation": "",
-    "gender": "",
-    "referral_source": "LinkedIn",
-    "notice_period_dropdown": "2 Months",
-    "notice_period_text": "2 months (can be mutually decided)",
-    "salary_policy": "blank_unless_required",
-    "salary_statement": "Aligned to market as per the role",
-    "salary_range_chf": "200,000 - 250,000",
-    "salary_single_chf": "220000",
-    "work_authorized_ch": "Yes",
-    "work_permit_type": "Permit C (Settled Foreign National / Niederlassungsbewilligung C)",
-    "require_sponsorship": "No",
-    "previously_employed": "No",
-    "relatives_or_conflicts": "No",
-    "willing_background_check": "Yes",
-}
+from app.services.portal_defaults import DEFAULT_PORTAL_QUESTIONNAIRE, PROFILE_OWNED_KEYS  # one table (§0.5)
 
 
 def _parse_portal_defaults(creds: Optional[AutoApplyCredential]) -> Dict[str, Any]:
@@ -5189,6 +5238,29 @@ def _parse_portal_defaults(creds: Optional[AutoApplyCredential]) -> Dict[str, An
         except Exception:
             pass
     return out
+
+
+def _with_profile_facts(db: Session, user_id: int, portal_defs: Dict[str, Any]) -> Dict[str, Any]:
+    """Portal defaults as shown in the form, with gender and salutation read from
+    the profile — their only owner (§0.5)."""
+    out = {k: v for k, v in (portal_defs or {}).items() if k not in PROFILE_OWNED_KEYS}
+    prof = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
+    for k in PROFILE_OWNED_KEYS:
+        out[k] = (getattr(prof, k, None) or "") if prof else ""
+    return out
+
+
+async def _fetch_linkedin_after_credentials_change(user_id: int) -> None:
+    """Verify the sign-in first (seconds — the page polls /linkedin/status for
+    the verdict), then fetch jobs in the same background task."""
+    try:
+        ok, msg = await run_linkedin_isolated(lambda s: _li_browser.verify_login(s, user_id))
+        logger.info(f"[LinkedIn] sign-in check, user {user_id}: ok={ok} — {msg[:120]}")
+        if ok:
+            ok2, msg2, n = await run_linkedin_isolated(lambda s: _li_browser.fetch_jobs(s, user_id))
+            logger.info(f"[LinkedIn] fetch after sign-in, user {user_id}: ok={ok2} new={n} — {msg2[:120]}")
+    except Exception as e:
+        logger.warning(f"[LinkedIn] sign-in check failed: {e}")
 
 
 @app.get("/auto-apply/settings", response_model=AutoApplySettingsResponse)
@@ -5218,20 +5290,84 @@ async def get_auto_apply_settings(
     portal_defs = _parse_portal_defaults(creds)
 
     if not creds and not li_sess:
-        return AutoApplySettingsResponse(configured=False, portal_defaults=portal_defs)
+        return AutoApplySettingsResponse(configured=False,
+                                         portal_defaults=_with_profile_facts(db, current_user.id, portal_defs))
 
     return AutoApplySettingsResponse(
         configured=True,
         linkedin_url=(creds.linkedin_url if creds else None) or (li_sess.profile_url if li_sess else None),
         linkedin_username=li_user or None,
         linkedin_password_set=li_pw_set,
-        linkedin_password=li_pw_plain or None,
         email_username=(creds.email_username if creds else None) or current_user.email,
         email_password_set=bool(em_pw_plain or (creds and creds.email_password_enc)),
-        email_password=em_pw_plain or None,
         llm_provider=(creds.llm_provider or "gemini") if creds else "gemini",
-        portal_defaults=portal_defs,
+        portal_defaults=_with_profile_facts(db, current_user.id, portal_defs),
+        password_reveal_consent=bool(creds and creds.password_reveal_consent_at),
     )
+
+
+def _password_reveal_consented(db: Session, user_id: int) -> bool:
+    creds = db.query(AutoApplyCredential).filter(AutoApplyCredential.user_id == user_id).first()
+    return bool(creds and creds.password_reveal_consent_at)
+
+
+@app.post("/auto-apply/settings/password-reveal-consent")
+async def set_password_reveal_consent(
+    payload: dict,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    Record (or withdraw) the user's consent to see their saved passwords in the
+    app. The owner keeps their passwords here and asked to see them; showing a
+    secret back is a deliberate choice, so it is asked once, timestamped, and can
+    be withdrawn. Passwords stay Fernet-encrypted at rest either way.
+    """
+    allow = bool((payload or {}).get("consent"))
+    creds = db.query(AutoApplyCredential).filter(AutoApplyCredential.user_id == current_user.id).first()
+    if not creds:
+        creds = AutoApplyCredential(user_id=current_user.id)
+        db.add(creds)
+    creds.password_reveal_consent_at = datetime.utcnow() if allow else None
+    db.commit()
+    return {"consent": allow, "consented_at": creds.password_reveal_consent_at.isoformat() if allow else None}
+
+
+@app.get("/auto-apply/settings/password/{which}")
+async def reveal_saved_password(
+    which: str,
+    current_user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+):
+    """
+    The saved LinkedIn or e-mail password, for its owner, on an explicit click.
+
+    The owner asked to be able to see their saved passwords (the app is where
+    they keep them). It is served only here: authenticated, owner-scoped, one
+    secret per request, never cached — not on every page load inside the
+    settings payload, which is where it used to travel (§0.11).
+    """
+    from fastapi.responses import JSONResponse
+    from app.models.database import LinkedInSession
+    if which not in ("linkedin", "email"):
+        raise HTTPException(status_code=404, detail="Unknown password")
+    if not _password_reveal_consented(db, current_user.id):
+        raise HTTPException(status_code=403, detail="consent_required")
+    creds = db.query(AutoApplyCredential).filter(AutoApplyCredential.user_id == current_user.id).first()
+    pw = ""
+    if which == "linkedin":
+        li = db.query(LinkedInSession).filter(LinkedInSession.user_id == current_user.id).first()
+        enc = (li.linkedin_pw_enc if li and li.linkedin_pw_enc else None) or (creds.linkedin_password_enc if creds else None)
+    else:
+        enc = creds.email_password_enc if creds else None
+    if enc:
+        try:
+            pw = decrypt_value(enc) or ""
+        except Exception:
+            pw = ""
+    if not pw:
+        raise HTTPException(status_code=404, detail="No password is saved.")
+    return JSONResponse({"password": pw}, headers={"Cache-Control": "no-store", "Pragma": "no-cache"})
 
 
 @app.post("/auto-apply/test-email")
@@ -5343,37 +5479,94 @@ async def save_auto_apply_settings(
     if payload.llm_provider is not None and payload.llm_provider in ("gemini", "claude"):
         creds.llm_provider = payload.llm_provider
     if payload.portal_defaults is not None and isinstance(payload.portal_defaults, dict):
+        incoming = dict(payload.portal_defaults)
+        # Gender and salutation belong to the profile, their only owner (§0.5).
+        # The questionnaire kept a second copy, so a choice made here never
+        # reached the profile the agent reads, and the form showed "choose".
+        profile_facts = {k: incoming.pop(k) for k in PROFILE_OWNED_KEYS if k in incoming}
+        if profile_facts:
+            prof = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
+            if prof is not None:
+                for k, v in profile_facts.items():
+                    setattr(prof, k, (v or "").strip() or None)
         merged_defs = _parse_portal_defaults(creds)
-        merged_defs.update({k: v for k, v in payload.portal_defaults.items() if v is not None})
+        merged_defs.update({k: v for k, v in incoming.items() if v is not None})
+        for k in PROFILE_OWNED_KEYS:
+            merged_defs.pop(k, None)
         creds.other_credentials_enc = json.dumps({"portal_defaults": merged_defs})
 
-    # Also synchronize LinkedIn credentials to LinkedInSession so both tabs stay aligned
+    # LinkedIn credentials go through the LinkedIn service, the one place that
+    # decides whether they changed (and so whether the session must sign in
+    # again). Writing the session row directly left a "password rejected" state
+    # in place, so a corrected password was never tried (2026-12-01).
+    li_changed = False
+    li_status = None
     if payload.linkedin_username or payload.linkedin_password:
         from app.models.database import LinkedInSession
         li_sess = db.query(LinkedInSession).filter(LinkedInSession.user_id == current_user.id).first()
-        if not li_sess:
-            li_sess = LinkedInSession(user_id=current_user.id)
-            db.add(li_sess)
-        if payload.linkedin_username:
-            li_sess.linkedin_email_enc = encrypt_value(payload.linkedin_username)
-        if payload.linkedin_password:
-            li_sess.linkedin_pw_enc = encrypt_value(payload.linkedin_password)
+        li_email = (payload.linkedin_username or "").strip() or (
+            decrypt_value(li_sess.linkedin_email_enc) if (li_sess and li_sess.linkedin_email_enc) else "") or (
+            creds.linkedin_username or "")
+        li_pw = payload.linkedin_password or (
+            decrypt_value(li_sess.linkedin_pw_enc) if (li_sess and li_sess.linkedin_pw_enc) else "") or (
+            decrypt_value(creds.linkedin_password_enc) if creds.linkedin_password_enc else "")
+        if li_email and li_pw:
+            before = li_sess.session_state if li_sess else None
+            db.flush()   # save_credentials looks this row up; never insert a second one
+            _li_browser.save_credentials(db, current_user.id, li_email, li_pw)
+            li_sess = db.query(LinkedInSession).filter(LinkedInSession.user_id == current_user.id).first()
+            li_changed = bool(li_sess and li_sess.session_state == "credentials_changed" and before != "credentials_changed")
+            from app.services.linkedin_browser import credentials_rejected
+            li_status = "changed" if li_changed else (
+                "unchanged_rejected" if (li_sess and credentials_rejected(li_sess.session_message or "")) else "unchanged")
 
     creds.updated_at = datetime.utcnow()
     db.commit()
     db.refresh(creds)
+
+    # A new e-mail password is verified the moment it is stored: the inbox
+    # watcher and every portal verification step depend on it, and finding out
+    # at the next application is too late (2026-12-01).
+    email_status = None
+    if payload.email_password:
+        from app.services.email_verification import EmailVerificationService
+        from app.services.system_issues import raise_issue, resolve_issue
+        em_user = (creds.email_username or "").strip() or current_user.email
+        try:
+            res = await asyncio.get_event_loop().run_in_executor(
+                None, EmailVerificationService(em_user, payload.email_password).test_connection)
+        except Exception as e:
+            res = {"ok": False, "message": f"Could not test the mailbox: {e}"}
+        email_status = {"ok": bool(res.get("ok")), "message": (res.get("message") or "")[:300]}
+        try:
+            if email_status["ok"]:
+                resolve_issue(db, "email_login")
+            else:
+                raise_issue(db, "email_login", "Application mailbox cannot be read",
+                            f"{email_status['message']} Update the application e-mail password in "
+                            "Auto-Application Settings.")
+            db.commit()
+        except Exception:
+            pass
+
+    if li_changed:
+        # Check the new credentials now; the page polls /linkedin/status and
+        # shows the verdict inline within about half a minute.
+        _li_browser._record_session_state(db, current_user.id, "checking", "Checking the LinkedIn sign-in…")
+        asyncio.get_event_loop().create_task(_fetch_linkedin_after_credentials_change(current_user.id))
 
     return AutoApplySettingsResponse(
         configured=True,
         linkedin_url=creds.linkedin_url,
         linkedin_username=creds.linkedin_username,
         linkedin_password_set=bool(creds.linkedin_password_enc),
-        linkedin_password=decrypt_value(creds.linkedin_password_enc) if creds.linkedin_password_enc else None,
         email_username=creds.email_username,
         email_password_set=bool(creds.email_password_enc),
-        email_password=decrypt_value(creds.email_password_enc) if creds.email_password_enc else None,
         llm_provider=creds.llm_provider or "gemini",
-        portal_defaults=_parse_portal_defaults(creds),
+        portal_defaults=_with_profile_facts(db, current_user.id, _parse_portal_defaults(creds)),
+        linkedin_status=li_status if payload.linkedin_password else None,
+        email_status=email_status,
+        password_reveal_consent=bool(creds.password_reveal_consent_at),
     )
 
 
@@ -5444,10 +5637,15 @@ async def get_auto_apply_accounts(
         logger.warning(f"Account modes not derived: {e}")
         modes = {}
     out = []
+    consented = _password_reveal_consented(db, current_user.id)
     for a in accounts:
         r = AutoApplyAccountResponse.model_validate(a).model_dump()
         m = modes.get(a.id) or {}
         r.update(mode=m.get("mode"), mode_label=m.get("label"), mode_evidence=m.get("evidence"))
+        # Shown to its owner only after they agreed to see saved passwords.
+        r["password_set"] = bool(a.password)
+        if not consented:
+            r["password"] = None
         out.append(r)
     return out
 

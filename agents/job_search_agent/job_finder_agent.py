@@ -149,6 +149,33 @@ def _title_tokens(text: str) -> set:
     return set(re.findall(r"[a-zäöüéèàç]+", (text or "").lower()))
 
 
+def clean_job_title(raw: Optional[str]) -> str:
+    """
+    A title as text: markup removed, entities decoded, whitespace collapsed.
+
+    job-room's search API returns titles with its search highlighting embedded
+    ("<em>Head</em> Global <em>IT</em>"); 1,450 rows were stored that way, and a
+    title flows straight into the CV, the cover letter and the role-name check.
+    Every source passes through here at ingest.
+    """
+    import html as _html
+    t = re.sub(r"<[^>]{0,200}>", "", raw or "")
+    t = _html.unescape(t)
+    return re.sub(r"\s+", " ", t).strip()
+
+
+#: Words that carry no discipline. "Head of IT" made "of" a discipline token, so
+#: every "Head of <anything>" — Supplier Innovation, Logistics, Compliance —
+#: matched as the right field AND level and scored up to 98 against an IT target
+#: (batch validation, 2026-11-30). Multilingual, like the postings.
+TITLE_FUNCTION_WORDS = {
+    "of", "and", "the", "for", "in", "at", "to", "with", "on", "a", "an",
+    "de", "der", "die", "das", "des", "und", "für", "im", "fur",
+    "et", "la", "le", "les", "du", "en", "pour", "di", "del", "della", "e",
+    "track", "global", "group", "team", "function",
+}
+
+
 def split_target_title(target: str) -> Tuple[set, set]:
     """
     Split a target job title into (seniority tokens, discipline tokens).
@@ -161,7 +188,7 @@ def split_target_title(target: str) -> Tuple[set, set]:
     seniority = tokens & SENIORITY_TOKENS
     disciplines: set = set()
     for tok in tokens - SENIORITY_TOKENS:
-        if len(tok) < 2:
+        if len(tok) < 2 or tok in TITLE_FUNCTION_WORDS:
             continue
         disciplines |= DISCIPLINE_SYNONYMS.get(tok, {tok})
     return seniority, disciplines
@@ -343,7 +370,7 @@ class JobFinderAgent:
             # The "Title @ Company" packing is still accepted for any scraper
             # that has not been migrated, but is no longer how the employer is
             # communicated — splitting it recorded the *portal* as the employer.
-            job_title = (candidate.title or "").strip()
+            job_title = clean_job_title(candidate.title)
             company_name = (getattr(candidate, "company", None) or "").strip()
 
             if not company_name and "@" in job_title:
