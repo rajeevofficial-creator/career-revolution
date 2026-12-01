@@ -41,7 +41,7 @@ from app.models.database import (
     AutoApplyAccount,
     LinkedInSession,
 )
-from app.utils.security import decrypt_value
+from app.utils.security import decrypt_value, is_encrypted_at_rest
 from app.services.llm_analysis import LLMAnalysisService
 from app.services.email_verification import EmailVerificationService
 
@@ -1730,6 +1730,11 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
 
         async with async_playwright() as pw:
             ua = _stealth_headers()["User-Agent"]
+            identity = {"user_agent": ua}
+            if ats == "linkedin" and linkedin_cookies:
+                # A random user agent presenting the LinkedIn session gets it revoked.
+                from app.services.linkedin_browser import LINKEDIN_CONTEXT_OPTIONS
+                identity = dict(LINKEDIN_CONTEXT_OPTIONS)
             context = await pw.chromium.launch_persistent_context(
                 user_data_dir=profile_dir,
                 # MT-1: headless by default. A visible window belongs to
@@ -1738,7 +1743,7 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
                 headless=headless,
                 args=_HEADLESS_ARGS if headless else _HEADED_ARGS,
                 viewport=_random_viewport(),
-                user_agent=ua,
+                **identity,
             )
             logger.info(
                 f"Auto-apply browser launched ({'headless' if headless else 'headed'}) "
@@ -1749,7 +1754,8 @@ def _run_playwright_in_thread(ats: str, app_data: dict, user_email: str, linkedi
                 # Inject LinkedIn session cookies to bypass login
                 if ats == "linkedin" and linkedin_cookies:
                     try:
-                        await context.add_cookies(linkedin_cookies)
+                        from app.services.linkedin_browser import apply_linkedin_identity
+                        await apply_linkedin_identity(context, linkedin_cookies)
                         logger.info(f"Injected {len(linkedin_cookies)} LinkedIn cookies.")
                     except Exception as e:
                         logger.warning(f"Cookie injection failed: {e}")
@@ -1893,13 +1899,58 @@ def _earliest_start_from_notice(notice) -> str:
 # ── Portal probe progress (§0.7 rule 1) ─────────────────────────────────────
 #: States that are not themselves progress. Visiting one of these three times in
 #: one probe means the portal is going in circles, even if never twice in a row.
-_NON_PROGRESS_BUCKETS = ("auth", "overlay", "unknown", "loading", "redirect")
+# job_description: a third return to the posting means "Apply" had no effect
+# (LinkedIn's external Apply opens a new tab the probe did not follow, 2026-12-01).
+_NON_PROGRESS_BUCKETS = ("auth", "overlay", "unknown", "loading", "redirect", "job_description")
 MAX_BUCKET_VISITS = 3
 _MISSING_PAGE = (
     "page not found", "404", "no longer available", "job not found", "position not found",
     "this job is no longer", "seite nicht gefunden", "nicht mehr verfügbar", "existiert nicht",
     "page introuvable", "n'est plus disponible", "pagina non trovata",
 )
+
+
+def linkedin_offsite_destination(request_url: str):
+    """The employer URL inside LinkedIn's external-apply redirect, or None.
+    LinkedIn routes "Apply on company website" through
+    /jobs/view/externalApply/<id>?url=…, a /redir/ link, or the share-profile
+    dialog's /safety/go/?url=… "Continue" link."""
+    from urllib.parse import urlparse, parse_qs, unquote
+    try:
+        u = urlparse(request_url or "")
+    except Exception:
+        return None
+    host = (u.hostname or "").lower()
+    if not (host == "linkedin.com" or host.endswith(".linkedin.com")):
+        return None
+    path = u.path.lower()
+    # /safety/go/?url=... is the "Continue" link in LinkedIn's "Share your
+    # profile?" dialog (2026-12-01) — the employer's application page.
+    if "externalapply" not in path and "/redir" not in path and "/safety/go" not in path:
+        return None
+    for key in ("url", "redirect", "dest"):
+        vals = parse_qs(u.query).get(key)
+        if vals:
+            dest = unquote(vals[0])
+            dh = (urlparse(dest).hostname or "").lower()
+            if dest.startswith("http") and dh and not (dh == "linkedin.com" or dh.endswith(".linkedin.com")):
+                return dest
+    return None
+
+
+def newest_tab(page, log=None):
+    """The newest open tab in this page's browser context — where a click that
+    opened a new window (LinkedIn's external Apply) actually went."""
+    try:
+        open_pages = [p for p in page.context.pages if not p.is_closed()
+                      and (p.url.startswith("http") or p.url == "about:blank")]
+        if open_pages and open_pages[-1] is not page:
+            if log is not None:
+                log.append(f"[PortalProbe] Following the new tab: {open_pages[-1].url[:120]}")
+            return open_pages[-1]
+    except Exception:
+        pass
+    return page
 
 
 def looks_like_missing_page(page_text: str, step_label: str = "") -> bool:
@@ -2066,7 +2117,8 @@ class AutoApplyAgent:
             try:
                 raw_pd = creds.other_credentials_enc
                 try:
-                    raw_pd = decrypt_value(raw_pd) or raw_pd
+                    # Plain JSON is not a token: decrypting it logged a false "Decryption failed".
+                    raw_pd = (decrypt_value(raw_pd) or raw_pd) if is_encrypted_at_rest(raw_pd) else raw_pd
                 except Exception:
                     pass
                 parsed_pd = json.loads(raw_pd)
@@ -2223,6 +2275,19 @@ class AutoApplyAgent:
         self._set_status(application, "requires_intervention", msg, log + [msg])
         return {"status": "intervention", "message": msg, "channel": ad.channel}, None
 
+    def _linkedin_session_cookies(self, user_id: int):
+        """The user's LinkedIn session cookies, or None. One loader for the apply
+        run and the Prepare-time probe: the probe opened LinkedIn without them and
+        stopped on the sign-up wall (Bavarian Nordic, 2026-12-01)."""
+        row = self.db.query(LinkedInSession).filter(LinkedInSession.user_id == user_id).first()
+        if not (row and row.cookies_enc):
+            return None
+        try:
+            return json.loads(decrypt_value(row.cookies_enc))
+        except Exception as e:
+            logger.warning(f"Could not load LinkedIn cookies: {e}")
+            return None
+
     def _resolve_target(self, application: JobApplication, url: str) -> dict:
         """Where this application is actually submitted — resolved before any
         browser opens (§0.14 rule 1). One implementation for the apply run and
@@ -2234,11 +2299,45 @@ class AutoApplyAgent:
         unresolved / jobs.ch-internal) and no browser may start."""
         ats = _detect_ats(url)
 
+        # A LinkedIn posting that says "Apply on company website" is a listing
+        # too: resolve the employer's page before any browser fills anything.
+        # Easy Apply postings stay on LinkedIn's own flow.
+        if ats == "linkedin":
+            from app.services.linkedin_browser import resolve_offsite_apply_url_sync
+            from app.services.system_issues import raise_issue, resolve_issue
+            off = resolve_offsite_apply_url_sync(application.user_id, url)
+            early_log = [f"LinkedIn apply route: {off.get('method') or ('Easy Apply' if off.get('easy_apply') else 'unresolved')}"
+                         f"{' — ' + off['note'] if off.get('note') else ''}"]
+            if off.get("url"):
+                try:
+                    resolve_issue(self.db, "linkedin_apply_link_unresolved"); self.db.commit()
+                except Exception:
+                    pass
+                url = off["url"]
+                ats = _detect_ats(url)
+                early_log.append(f"LinkedIn hands off to the employer: {ats.upper()} ({url})")
+            elif not off.get("easy_apply"):
+                msg = ("[linkedin_offsite_unresolved] LinkedIn says 'Apply on company website' but the employer link "
+                       f"could not be read ({off.get('note') or 'unknown'}). Your documents can still be prepared; "
+                       "open the posting on LinkedIn to apply.")
+                try:
+                    raise_issue(self.db, "linkedin_apply_link_unresolved",
+                                "LinkedIn employer links could not be read",
+                                f"{msg[:300]} Every tier (new tab, dialog link, network) was tried.")
+                    self.db.commit()
+                except Exception:
+                    pass
+                self._set_status(application, "requires_intervention", msg, early_log + [msg])
+                return {"stop": {"status": "intervention", "message": msg}, "url": url, "ats": ats,
+                        "identity": None, "log": early_log}
+        else:
+            early_log = []
+
         # APP-2: a job-room.ch ad is a listing, not a form. Resolve it to where
         # one actually applies before any browser starts. It used to fall
         # through to `generic`, which drove the job-room page itself — 56% of
         # the catalogue, none of it ever reachable that way.
-        resolution_log: list = []
+        resolution_log: list = list(early_log)
         if ats == "jobroom":
             stop, resolved = self._resolve_job_room(application, url, resolution_log)
             if stop is not None:
@@ -2400,13 +2499,9 @@ class AutoApplyAgent:
         linkedin_cookies = None
         if ats == "linkedin":
             session_row = self.db.query(LinkedInSession).filter(LinkedInSession.user_id == application.user_id).first()
-            if session_row and session_row.cookies_enc:
-                try:
-                    cookies_json = decrypt_value(session_row.cookies_enc)
-                    linkedin_cookies = json.loads(cookies_json)
-                    logger.info(f"Retrieved {len(linkedin_cookies)} cookies from LinkedInSession for user {user.email}")
-                except Exception as e:
-                    logger.warning(f"Could not load LinkedIn cookies: {e}")
+            linkedin_cookies = self._linkedin_session_cookies(application.user_id)
+            if linkedin_cookies:
+                logger.info(f"Retrieved {len(linkedin_cookies)} cookies from LinkedInSession for user {user.email}")
             # Also expose the session login credentials so _ensure_linkedin_session can
             # fall back to a full credential login when the injected cookies are stale.
             # These are the credentials from the LinkedIn Connection setup, which always
@@ -2664,6 +2759,7 @@ class AutoApplyAgent:
         url = resolved_t["url"]
 
         app_data = self._get_app_data(application, user, profile, creds, ats_identity=resolved_t["identity"])
+        probe_cookies = self._linkedin_session_cookies(application.user_id) if resolved_t.get("ats") == "linkedin" else None
         app_data["url"] = url
         dom = urlparse(url).netloc.lower()
         co_name = app_data.get("company") or dom
@@ -2676,9 +2772,12 @@ class AutoApplyAgent:
 
                 log = [f"[PortalProbe] Probing {url}"]
                 new_acct = None
-                portal_mode = "auto_apply:full"
-                issue_code = None
-                reason = "Live Apply form verified — Ready for Run Auto"
+                # Inconclusive until an application form is actually reached: the
+                # probe used to start at "verified" and keep it after six steps that
+                # never left the job posting (Bavarian Nordic, 2026-12-01).
+                portal_mode = "auto_apply:assisted"
+                issue_code = "probe_inconclusive"
+                reason = "The portal probe did not reach an application form — use Open Portal"
                 is_live_open = True
                 final_url = url
 
@@ -2712,11 +2811,32 @@ class AutoApplyAgent:
 
                 async with async_playwright() as pw:
                     browser = await pw.chromium.launch(headless=True)
-                    context = await browser.new_context(
-                        viewport={"width": 1440, "height": 900},
-                        user_agent=_stealth_headers()["User-Agent"],
-                    )
+                    if probe_cookies:
+                        # The LinkedIn session only under LinkedIn's own identity —
+                        # any other fingerprint gets the session revoked.
+                        from app.services.linkedin_browser import LINKEDIN_CONTEXT_OPTIONS, apply_linkedin_identity
+                        context = await browser.new_context(viewport={"width": 1280, "height": 900},
+                                                            **LINKEDIN_CONTEXT_OPTIONS)
+                        try:
+                            await apply_linkedin_identity(context, probe_cookies)
+                        except Exception as e:
+                            log.append(f"[PortalProbe] LinkedIn session not applied: {e}")
+                    else:
+                        context = await browser.new_context(
+                            viewport={"width": 1440, "height": 900},
+                            user_agent=_stealth_headers()["User-Agent"],
+                        )
                     page = await context.new_page()
+                    # LinkedIn's "Apply on company website": the click requests its
+                    # external-apply redirect, which carries the employer's URL, even
+                    # when headless Chromium never opens the new tab (2026-12-01).
+                    offsite = {"url": None}
+
+                    def _watch_offsite(req):
+                        dest = linkedin_offsite_destination(req.url)
+                        if dest and not offsite["url"]:
+                            offsite["url"] = dest
+                    context.on("request", _watch_offsite)
                     try:
                         from app.services.llm_budget import reset_loop_state
                         reset_loop_state()
@@ -2738,6 +2858,17 @@ class AutoApplyAgent:
 
                         # Up to 6 probe steps: Job Description -> Click Apply -> Login/Register -> Email Verify -> Verify Form State (STOP before submit!)
                         for step in range(6):
+                            # Follow a tab the last click opened (an external "Apply").
+                            page = newest_tab(page, log)
+                            # ...or the employer URL LinkedIn's redirect revealed.
+                            if offsite["url"] and "linkedin.com" in (page.url or ""):
+                                log.append(f"[PortalProbe] LinkedIn external apply -> {offsite['url'][:120]}")
+                                try:
+                                    await page.goto(offsite["url"], wait_until="domcontentloaded", timeout=30000)
+                                    await _human_delay(1500, 2500)
+                                except Exception as e:
+                                    log.append(f"[PortalProbe] Could not open the employer page: {e}")
+                                offsite["url"] = "followed"
                             final_url = page.url or final_url
                             analysis = await orch._analyst.analyse(page)
                             log.append(f"[PortalProbe step {step+1}] state={analysis.state.value} step='{analysis.step_label}'")

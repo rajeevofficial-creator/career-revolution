@@ -245,3 +245,14 @@ async def test_a_2026_card_without_li_or_data_attributes_yields_its_company():
     got = {j["linkedin_job_id"]: (j["company"], j["location"]) for j in jobs}
     assert got == {"4496362082": ("Acme Robotics AG", "Zug, Switzerland (On-site)"),
                    "4496362099": ("Beta Bank", "Zürich, Switzerland")}, got
+
+
+def test_the_portal_probe_uses_the_linkedin_session():
+    """Bavarian Nordic (2026-12-01): the probe opened LinkedIn without the
+    session and stopped on the sign-up wall; the apply run had the cookies."""
+    src = (pathlib.Path(__file__).parent.parent / "agents" / "auto_apply_agent.py").read_text(encoding="utf-8")
+    probe = src[src.index("async def probe_and_prepare_portal"):]
+    assert "_linkedin_session_cookies(" in probe
+    # ...and presents it only under LinkedIn's own browser identity: a foreign
+    # fingerprint got the session revoked (2026-12-01).
+    assert "apply_linkedin_identity(context, probe_cookies)" in probe and "LINKEDIN_CONTEXT_OPTIONS" in probe

@@ -328,3 +328,85 @@ def test_a_german_jobs_ch_link_is_resolved():
     for path in ("en/vacancies", "de/stellenangebote", "fr/offres-emplois"):
         m = _JOBS_CH_ID_RE.search(f"https://www.jobs.ch/{path}/detail/{ad}/?utm_source=job-room.ch")
         assert m and m.group(1) == ad, path
+
+
+# ── job-room is the public portal, searched with the users' own titles ───────
+
+def test_job_room_is_identified_by_host_not_substring():
+    """'"rav" in source_name' matched "Travel"; the flag is by host (invariant 18)."""
+    from app.main import _is_job_room_host
+    assert _is_job_room_host("https://www.job-room.ch/home/job-seeker/job-detail/x")
+    assert _is_job_room_host("www.work.swiss/job/1")
+    assert not _is_job_room_host("https://www.travel-jobs.ch/rav")
+    assert not _is_job_room_host("https://job-room.ch.evil.example/x")
+
+
+def test_nothing_claims_early_access():
+    """The app reads PUBLIC job-room ads only; the RAV-restricted 5-day window
+    needs a RAV-linked login it does not use. The UI said "RAV Pre-Access"."""
+    import pathlib
+    root = pathlib.Path(__file__).parent.parent
+    for rel in ("simple_frontend/app.js", "simple_frontend/index.html", "app/main.py", "app/services/ingestion_service.py"):
+        src = (root / rel).read_text(encoding="utf-8")
+        assert "RAV Pre-Access" not in src and "is_early_access" not in src, rel
+
+
+def _jr_page(n, start=0):
+    return [{"jobAdvertisement": {"id": f"ad{start + i}", "status": "PUBLISHED_PUBLIC",
+             "jobContent": {"jobDescriptions": [{"title": f"Job {start + i}", "description": "x" * 50}],
+                            "company": {"name": "Acme"}}}} for i in range(n)]
+
+
+class _Resp:
+    def __init__(self, items, total):
+        self.status_code = 200
+        self._items = items
+        self.headers = {"x-total-count": str(total)}
+
+    def json(self):
+        return self._items
+
+
+def _run_jr(monkeypatch, pages, known_after=None):
+    import asyncio
+    import app.services.ingestion_service as ing
+    calls = []
+
+    def fake_post(url, json=None, headers=None, timeout=None):
+        calls.append(json)
+        page = int(url.split("page=")[1].split("&")[0])
+        return _Resp(pages[page] if page < len(pages) else [], sum(len(p) for p in pages))
+    monkeypatch.setattr(ing.requests, "post", fake_post)
+    monkeypatch.setattr(ing, "catalogue_page_already_known",
+                        lambda results: known_after is not None and len(calls) >= known_after)
+    res = asyncio.run(ing.IngestionService()._ingest_job_room(location="Switzerland", keyword=""))
+    return res, calls
+
+
+def test_job_room_capture_is_not_keyword_filtered(monkeypatch):
+    """Capture records what is published; relevance is decided per user later.
+    A fixed IT list saw 2,441 of 12,576 weekly ads; titles as phrases saw 33."""
+    from app.config import JOB_ROOM_PAGE_SIZE
+    _, calls = _run_jr(monkeypatch, [_jr_page(10)])
+    assert calls[0]["keywords"] == []
+
+
+def test_job_room_pages_until_it_reaches_known_ads(monkeypatch):
+    """It read one page of 80 and never paged: a sync after any gap lost the rest."""
+    from app.config import JOB_ROOM_PAGE_SIZE
+    full = JOB_ROOM_PAGE_SIZE
+    res, calls = _run_jr(monkeypatch, [_jr_page(full), _jr_page(full, full), _jr_page(full, 2 * full)], known_after=2)
+    assert len(calls) == 2 and len(res) == 2 * full
+
+
+def test_job_room_stops_at_the_end_of_results(monkeypatch):
+    from app.config import JOB_ROOM_PAGE_SIZE
+    res, calls = _run_jr(monkeypatch, [_jr_page(JOB_ROOM_PAGE_SIZE), _jr_page(7, JOB_ROOM_PAGE_SIZE)])
+    assert len(calls) == 2 and len(res) == JOB_ROOM_PAGE_SIZE + 7
+
+
+def test_job_room_paging_is_bounded(monkeypatch):
+    from app.config import JOB_ROOM_PAGE_SIZE, JOB_ROOM_MAX_PAGES
+    pages = [_jr_page(JOB_ROOM_PAGE_SIZE, i * JOB_ROOM_PAGE_SIZE) for i in range(JOB_ROOM_MAX_PAGES + 5)]
+    _, calls = _run_jr(monkeypatch, pages)
+    assert len(calls) == JOB_ROOM_MAX_PAGES

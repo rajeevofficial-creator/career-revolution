@@ -444,3 +444,44 @@ def test_every_page_state_has_a_probe_branch():
     probe = src[src.index("async def probe_and_prepare_portal"):]
     for st in PageState:
         assert f"PageState.{st.name}" in probe, f"probe has no branch for {st.name}"
+
+
+def test_returning_to_the_posting_three_times_is_stuck():
+    """Bavarian Nordic (2026-12-01): 'Apply' opened LinkedIn's external tab, the
+    probe stayed on the posting, and clicked Apply five times."""
+    from agents.auto_apply_agent import probe_progress_verdict
+    history, stopped_at = [], None
+    for i, st in enumerate(_states("job_description", "job_description", "job_description", "job_description"), 1):
+        if probe_progress_verdict(history, st, [{"label": f"x{i}"}] * i):
+            stopped_at = i
+            break
+    assert stopped_at == 3
+
+
+def test_the_probe_follows_a_new_tab():
+    from types import SimpleNamespace as NS
+    from agents.auto_apply_agent import newest_tab
+    first = NS(url="https://www.linkedin.com/jobs/view/1/", is_closed=lambda: False)
+    second = NS(url="https://careers.example.com/apply/1", is_closed=lambda: False)
+    ctx = NS(pages=[first, second]); first.context = ctx; second.context = ctx
+    log = []
+    assert newest_tab(first, log) is second and "Following the new tab" in log[0]
+    assert newest_tab(second) is second
+
+
+def test_the_probe_claims_ready_only_after_reaching_a_form():
+    import pathlib
+    src = pathlib.Path(__file__).parent.parent.joinpath("agents", "auto_apply_agent.py").read_text(encoding="utf-8")
+    probe = src[src.index("async def probe_and_prepare_portal"):]
+    assert probe.count('portal_mode = "auto_apply:full"') == 1, "only the form-reached branch may claim Ready"
+    assert 'issue_code = "probe_inconclusive"' in probe
+
+
+def test_linkedin_external_apply_reveals_the_employer_url():
+    from agents.auto_apply_agent import linkedin_offsite_destination as d
+    assert d("https://www.linkedin.com/jobs/view/externalApply/4496294230?url=https%3A%2F%2Fjobs.bavarian-nordic.com%2Fjob%2F123&urlHash=x") \
+        == "https://jobs.bavarian-nordic.com/job/123"
+    assert d("https://www.linkedin.com/redir/redirect?url=https%3A%2F%2Fcareers.example.ch%2Fapply") == "https://careers.example.ch/apply"
+    assert d("https://www.linkedin.com/jobs/view/4496294230/") is None
+    assert d("https://www.linkedin.com/jobs/view/externalApply/1?url=https%3A%2F%2Fwww.linkedin.com%2Ffeed") is None
+    assert d("https://evil.example.com/externalApply?url=https%3A%2F%2Fx.ch") is None

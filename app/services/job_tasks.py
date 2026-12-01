@@ -441,6 +441,16 @@ async def batch_apply_worker(
         return (1 if is_cons else 0, -(a.id or 0))
 
     all_prepared.sort(key=_app_priority)
+    # Never submit a second application for a role already applied to under
+    # another listing of the same employer (application_status.find_duplicate_application).
+    from app.services.application_status import find_duplicate_application, SUBMITTED_STATUSES
+    def _is_duplicate(a: JobApplication) -> bool:
+        job = a.job_opportunity
+        if job is None:
+            return False
+        dup = find_duplicate_application(db, user_id, job.company, job.title, exclude_id=a.id)
+        return dup is not None and dup.status in SUBMITTED_STATUSES
+    all_prepared = [a for a in all_prepared if not _is_duplicate(a)]
     apps = all_prepared[:limit]
 
     skipped_needs_review = (

@@ -82,3 +82,14 @@ def test_a_german_sign_off_is_stripped_for_the_template():
     a = JobPreparationAgent.__new__(JobPreparationAgent)
     out = a._post_process_generated({"cover_letter": "Sehr geehrte Damen und Herren,\n\nText der Bewerbung mit Erfahrung für die Stelle.\n\nFreundliche Grüsse\nA B"})
     assert "Freundliche Grüsse" not in out["cover_letter"]
+
+
+def test_a_role_is_not_greeted_as_a_person():
+    """Live 2026-12-01: "Dear VP of IT," and "Dear Geschäftsleitung (Executive
+    Board / Management Board),"."""
+    from app.services.text_language import is_person_name
+    for role in ("VP of IT", "Geschäftsleitung (Executive Board / Management Board)", "HR Team",
+                 "Head of Talent Acquisition", "Personalabteilung"):
+        assert not is_person_name(role), role
+        assert salutation("en", role) == "Dear Hiring Manager,"
+    assert salutation("de", "Sandra Aebi") == "Guten Tag Sandra Aebi,"

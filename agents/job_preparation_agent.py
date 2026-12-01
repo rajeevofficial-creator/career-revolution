@@ -601,7 +601,7 @@ class JobPreparationAgent:
         {json.dumps(battle_plan, indent=2)}
         COMPANY PROFILE & CULTURE: {json.dumps(structured_intel.get('company_profile'), indent=2)}
         COMPANY CHALLENGES & INTEL: {json.dumps(structured_intel.get('company_challenges_and_strategic_focus'), indent=2)}
-        TARGET VOCABULARY & TECH STACK: {json.dumps(structured_intel.get('tech_stack_tools', []) + structured_intel.get('target_vocabulary_keywords', []), indent=2)}
+        TARGET VOCABULARY & TECH STACK: {json.dumps((structured_intel.get('tech_stack_tools') or []) + (structured_intel.get('target_vocabulary_keywords') or []), indent=2)}
         
         USER MASTER DATA (Note: experience bullets are ALREADY pre-sorted so the highest-scoring proof points for C1..Cn appear first under each role):
         {json.dumps(master_context['user'], indent=2)}
@@ -622,11 +622,11 @@ class JobPreparationAgent:
         
         REQUIREMENTS:
         1. **tagline**: A one-line professional tagline built only from USER MASTER DATA and aimed at "{job_title}" (it must not claim the target title as a role the candidate holds).
-        2. **expertise_summary**: A compelling 3-4 sentence summary of the candidate's strengths for THIS role ({battle_plan.get('top_skills', [])}), drawn only from USER MASTER DATA.
+        2. **expertise_summary**: A compelling 3-4 sentence summary of the candidate's strengths for THIS role ({(battle_plan.get('top_skills') or [])}), drawn only from USER MASTER DATA.
         3. **tailored_experiences**: Top 4-5 key experiences with 3-4 bullet points each. Format: 'role', 'company', 'dates' (year only, e.g. "2023 - Present"), and 'bullets'. Each bullet begins with a strong action verb; include a figure ONLY where USER MASTER DATA states that figure, never an estimate or an invented one.
         4. **tailored_strengths**: List of 8-10 core competencies from USER MASTER DATA, ordered by relevance to {job_title}.
         5. **cover_letter**: A powerful 1-page cover letter (STRICT MAX 280 WORDS):
-           - Opening: Address '{salutation}'. If the letter names the position, it names it EXACTLY as "{job_title}", never the candidate's own headline or desired title. Connect the candidate to {company}'s needs ({battle_plan.get('company_challenges', [])[:2]}).
+           - Opening: Address '{salutation}'. If the letter names the position, it names it EXACTLY as "{job_title}", never the candidate's own headline or desired title. Connect the candidate to {company}'s needs ({(battle_plan.get('company_challenges') or [])[:2]}).
            - Body (Achievements): 3 distinct markdown bullet points, each a different achievement from USER MASTER DATA chosen for this posting; use figures only as USER MASTER DATA states them.
            - Closing: High-confidence value proposition and clear call-to-action for an interview. (DO NOT include 'Sincerely' or name sign-off line at the bottom).
         
@@ -682,7 +682,15 @@ class JobPreparationAgent:
                 )
                 # Naming a different job, or repeating an achievement, is
                 # falsifiable and blocks like an ungrounded credential.
-                from app.services.claim_grounding import check_letter_consistency
+                from app.services.claim_grounding import check_letter_consistency, repair_wrong_role
+                # A wrongly named role is repaired deterministically first: the
+                # wrong phrase is known exactly, and a model rewrite did not
+                # reliably remove it (Aartesys, 2026-12-01).
+                cl_fixed, n_fixed = repair_wrong_role(cl_text, job_title, _profile_titles(profile, user_master))
+                if n_fixed:
+                    logger.info(f"Repaired {n_fixed} wrongly named role(s) in the cover letter")
+                    cl_text = cl_fixed
+                    response_data['cover_letter'] = cl_fixed
                 grounding.findings.extend(
                     check_letter_consistency(cl_text, job_title, _profile_titles(profile, user_master)))
 
@@ -690,7 +698,7 @@ class JobPreparationAgent:
                     job_description,
                     temp_md_cv,
                     cl_text,
-                    target_keywords=battle_plan.get('keywords', []),
+                    target_keywords=(battle_plan.get('keywords') or []),
                     master_data=user_master,
                     deterministic_findings=grounding.summary(),
                 )

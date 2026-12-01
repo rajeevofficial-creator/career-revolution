@@ -89,3 +89,30 @@ def test_a_missing_profile_field_is_omitted_not_printed_as_na():
     md = JobPreparationAgent._generate_markdown_cv(None, {"name": "A B", "email": "a@example.com", "tagline": "t"})
     assert "N/A" not in md
     assert "- Email: a@example.com" in md and "Location" not in md and "## PERSONAL" not in md
+
+
+def test_list_lookups_survive_a_null_field():
+    """Bavarian Nordic (LinkedIn, 2026-12-01): a parsed field present but null
+    crashed preparation with "NoneType + list"."""
+    import re as _re
+    src = pathlib.Path(__file__).parent.parent.joinpath("agents", "job_preparation_agent.py").read_text(encoding="utf-8")
+    assert not _re.search(r"\b(structured_intel|battle_plan)\.get\('[a-z_]+', \[\]\)", src)
+
+
+def test_a_wrongly_named_role_is_repaired_and_then_passes():
+    """Aartesys (2026-12-01): the letter named the candidate's headline as the
+    CTO position again; the gate held it, a rewrite had not fixed it."""
+    from app.services.claim_grounding import display_title, repair_wrong_role
+    title = "Chief Technology Officer (CTO) (m/w/d) - Technologie, Produktentwicklung - Mitglied der Geschäftsleitung"
+    assert display_title(title) == "Chief Technology Officer (CTO)"
+    fixed, n = repair_wrong_role(BRACK_LETTER, "Head of Engineering Market Insights", [HEADLINE])
+    assert n == 1 and "Head of IT & Digital Transformation role" not in fixed
+    assert "Head of Engineering Market Insights role" in fixed
+    assert not [f for f in check_letter_consistency(fixed, "Head of Engineering Market Insights", [HEADLINE])
+                if f.kind == "wrong_role"]
+
+
+def test_the_right_role_is_left_alone():
+    from app.services.claim_grounding import repair_wrong_role
+    letter = "I am applying for the Head of IT Development Global position at Bertschi."
+    assert repair_wrong_role(letter, "Head of IT Development Global (m/w/d)", [HEADLINE]) == (letter, 0)

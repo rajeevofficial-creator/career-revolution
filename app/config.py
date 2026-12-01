@@ -162,8 +162,24 @@ HEURISTIC_WEIGHTS = {
     "DISCIPLINE_ONLY_FACTOR": 0.75,
 }
 # How often the job-room.ch fast lane pulls newly published vacancies and aligns
-# them to every user. job-room publishes Swiss vacancies (RAV early access)
-# before most other portals, so this is the speed lever for responding first.
+# them to every user. job-room (the official Swiss public portal) often lists
+# vacancies before other portals, so this is the speed lever for responding
+# first. It sees public ads only — not the RAV-restricted 5-day window.
 # The sync and the alignment run off the server's event loop
 # (app/services/isolated.py), so the interval is purely a business choice.
 JOB_ROOM_FAST_LANE_MINUTES = int(os.getenv("JOB_ROOM_FAST_LANE_MINUTES", "60"))
+
+# job-room capture paging: newest first, this many ads per request, at most this
+# many pages per sync (bounds a first run or a long outage; a caught-up sync
+# stops after the first page of already-known ads).
+JOB_ROOM_PAGE_SIZE = int(os.getenv("JOB_ROOM_PAGE_SIZE", "100"))
+JOB_ROOM_MAX_PAGES = int(os.getenv("JOB_ROOM_MAX_PAGES", "10"))
+
+# jobs.ch capture: ~40,000 ads a week (measured 2026-12-02), ~3,000 between the
+# twice-daily refreshes; at most this many pages of 100 per sync.
+JOBS_CH_MAX_PAGES = int(os.getenv("JOBS_CH_MAX_PAGES", "40"))
+
+# A paged portal capture (jobs.ch, job-room) stops itself after this many
+# seconds and keeps what it read. The run's per-source timeout is this + 30,
+# because a cancelled capture loses everything it had collected.
+PAGED_SOURCE_BUDGET_S = int(os.getenv("PAGED_SOURCE_BUDGET_S", "150"))

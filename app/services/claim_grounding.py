@@ -383,23 +383,63 @@ def _bullets(text: str) -> List[str]:
             for m in re.finditer(r"(?m)^\s*[-*•]\s+(.+)$", text or "")]
 
 
+def _wrong_role_mentions(cover_letter: str, job_title: str, profile_titles: Sequence[str] = ()):
+    """Every place the letter names a role that is not the one applied for.
+    One matcher for the check and the repair, so they cannot disagree."""
+    target = _title_tokens(job_title)
+    if not target:
+        return []
+    out = []
+    for m in _ROLE_MENTION.finditer(cover_letter or ""):
+        named = _title_tokens(m.group(1))
+        if len(named) < 2:
+            continue          # "this role", "the Director role" — too little to judge
+        overlap = len(named & target) / len(named)
+        is_profile_title = any(named and named <= _title_tokens(p) for p in profile_titles if p)
+        if overlap < 0.5 or (is_profile_title and overlap < 1):
+            out.append(m)
+    return out
+
+
+def display_title(job_title: str) -> str:
+    """The posting's role as a letter names it: portal noise removed, the first
+    segment of a compound title. "Chief Technology Officer (CTO) (m/w/d) -
+    Technologie, ... - Mitglied der Geschäftsleitung" -> "Chief Technology Officer (CTO)"."""
+    t = _TITLE_NOISE.sub(" ", job_title or "")
+    t = re.split(r"\s+[-–|]\s+", t)[0]
+    return re.sub(r"\s+", " ", t).strip(" ,;-–")
+
+
+def repair_wrong_role(cover_letter: str, job_title: str, profile_titles: Sequence[str] = ()):
+    """
+    Replace every wrongly named role with the posting's own role name.
+
+    The writer kept naming the candidate's headline as the position (EY, Brack,
+    Aartesys) despite the prompt, and a model rewrite did not reliably fix it.
+    The wrong phrase is known exactly, so the repair is a text substitution —
+    deterministic, free, and re-checked by `check_letter_consistency` after.
+    Returns (text, number_repaired).
+    """
+    text = cover_letter or ""
+    wanted = display_title(job_title)
+    mentions = _wrong_role_mentions(text, job_title, profile_titles)
+    if not wanted or not mentions:
+        return text, 0
+    for m in reversed(mentions):            # right to left keeps earlier offsets valid
+        a, b = m.span(1)
+        text = text[:a] + wanted + text[b:]
+    return text, len(mentions)
+
+
 def check_letter_consistency(cover_letter: str, job_title: str,
                              profile_titles: Sequence[str] = ()) -> List[GroundingFinding]:
     """Hard findings for a letter that names a different job than the one
     applied for, or repeats an achievement bullet."""
     out: List[GroundingFinding] = []
-    target = _title_tokens(job_title)
-    if target:
-        for m in _ROLE_MENTION.finditer(cover_letter or ""):
-            named = _title_tokens(m.group(1))
-            if len(named) < 2:
-                continue          # "this role", "the Director role" — too little to judge
-            overlap = len(named & target) / len(named)
-            is_profile_title = any(named and named <= _title_tokens(p) for p in profile_titles if p)
-            if overlap < 0.5 or (is_profile_title and overlap < 1):
-                out.append(GroundingFinding(
-                    term=f"names the role as '{m.group(1).strip()}' (applying for '{job_title}')",
-                    severity="hard", kind="wrong_role", context=_sentence_for(cover_letter, m.group(0))))
+    for m in _wrong_role_mentions(cover_letter, job_title, profile_titles):
+        out.append(GroundingFinding(
+            term=f"names the role as '{m.group(1).strip()}' (applying for '{job_title}')",
+            severity="hard", kind="wrong_role", context=_sentence_for(cover_letter, m.group(0))))
     bl = _bullets(cover_letter)
     for i in range(len(bl)):
         a = set(re.findall(r"[a-z0-9]+", bl[i].lower()))

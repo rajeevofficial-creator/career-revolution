@@ -1026,10 +1026,23 @@ venv\Scripts\python.exe run.py
   process and let the watchdog relaunch it with the code on disk; a second
   `run.py` started by hand fails to bind while the watchdog's copy answers.
 * **job-room runs hourly** (`JOB_ROOM_FAST_LANE_MINUTES`, `app/config.py`, env
-  override). job-room publishes Swiss vacancies before most portals, so this is
-  the speed lever; it was 30 minutes. The interval is a business choice only —
-  the earlier freeze came from running the work on the event loop, not from
-  its frequency.
+  override); it was 30 minutes. The interval is a business choice only — the
+  earlier freeze came from running the work on the event loop, not its frequency.
+* **job-room capture is complete, incremental and unfiltered.** It is the
+  official Swiss *public* portal (SECO/RAV), read through its public API with no
+  login. Capture pages newest-first (`JOB_ROOM_PAGE_SIZE` 100) until a page is
+  ≥ 90% already in the catalogue, job-room runs out, or `JOB_ROOM_MAX_PAGES`
+  (10) — measured: first run 1,000 ads (+839 jobs), the next one page and stop.
+  It read one page of 80 and never paged, and filtered by keyword at capture: a
+  fixed IT list saw 2,441 of 12,576 weekly ads; the users' titles as phrases saw
+  33. Relevance is decided per user by Stages 3–4, never at capture. An explicit
+  keyword (a manual search) is still honoured.
+* **It is not early access.** Ads reserved for RAV-registered job seekers for 5
+  working days (Stellenmeldepflicht, `PUBLISHED_RESTRICTED`) need a RAV-linked
+  sign-in (AGOV + 2FA) the app does not use; a non-registered account sees the
+  same public ads. Nothing may claim otherwise — the UI badge is "job-room"
+  ("official public portal, often first"), set by host (`_is_job_room_host`),
+  never by `"rav" in source_name`.
 * **Heavy work never runs on the server's event loop.** `app/services/isolated.run_isolated(work)`
   gives `work(db)` its own loop, thread and DB session. The job-room fast lane
   re-aligned every user's matches on the loop 25 s after each start and every
@@ -1280,6 +1293,36 @@ All three are fixed:
 
 `JobOpportunity` carries **no score at all**. It is a market fact shared by every
 user, so per-user relevance has no meaning on it.
+
+### Capture reads everything published, not a first page
+
+Measured 2026-12-02 against each portal's own count: **jobs.ch published 40,402
+ads in 7 days and capture read one page of 100 (0.25%)**; job-room 12,576 and
+capture read 80. A portal API that pages must be paged:
+`ingestion_service` reads newest-first until a page is ≥ 90% already in the
+catalogue (`catalogue_page_already_known`, one IN query, shared by every paged
+source), the portal runs out, or a per-portal cap (`JOBS_CH_MAX_PAGES` 40,
+`JOB_ROOM_MAX_PAGES` 10). No keyword filter at capture — relevance is Stages 3–4.
+
+**A paged capture keeps what it read.** `asyncio.wait_for` cancelling a source
+discards everything it collected: on 2026-12-01 jobs.ch reached page ~30 when the
+60 s per-source limit fired, and the run kept none of it, logging only a timeout
+warning. Paged portals stop themselves at `PAGED_SOURCE_BUDGET_S` (stop reason
+"time budget") and the run allows them that budget + 30 s.
+
+**Portal APIs are routed by host** (`ingestion_service.portal_api_for`, invariant
+18). `"jobs.ch" in url` sent ten other boards — itjobs.ch, ict-jobs.ch,
+financejobs.ch, pharmajobs.ch, publicjobs.ch, swissdevjobs.ch, tech-jobs.ch,
+zentralschweizjobs.ch, jobs.chmedia.ch — to the jobs.ch API. Their own listings
+were never read, and their yield was credited to jobs.ch, so they were labelled
+`unproductive`/`unreachable`. The next validation sweep re-judges them on their own output.
+
+Capture records the **listing** a portal publishes, with the text and date its
+search API already returns; it makes no per-ad detail call. jobs.ch used to call
+its detail API once per ad to find the employer link — thousands of calls at full
+volume — which `_resolve_target` already does at apply time through the same API
+(§0.14). Verified on 2026-12-02: every live job is aligned for the user (0
+unscored) and none is located outside Switzerland.
 
 ### Capture is not enrichment
 
@@ -1696,10 +1739,15 @@ set rather than an error — the failure mode is always a blank screen.
   blocklist. The LLM's `top_skills` and the §0.16 lead directive compensate in
   generation, not in matching. Successor: semantic requirement ↔ profile
   matching, field- and language-agnostic.
-- **job-room ingestion keywords are an IT selection.** `ingestion_service`
-  queries the shared catalogue with fixed IT terms when no keyword is given —
-  a market-scope decision for a shared table (§0.4) that needs an owner, not a
-  per-user default.
+- **jobup.ch capture calls a host that does not exist** (`api.jobup.ch` — DNS
+  fails), so it has produced nothing. jobup belongs to JobCloud with jobs.ch;
+  whether jobs.ch's API covers its ads is unverified.
+- **Other boards are still one page.** Jobscout24, Jobwinner, Alpha-Jobs and
+  similar are scraped generically from their first results page; each needs the
+  same paged capture if its API supports paging.
+- **Four active job-room sources** (ids 82, 170, 399, 475) all route to the
+  same API, so the weekly crawl queries job-room four times (the incremental
+  stop keeps it to one page each). Deactivating the duplicates is an admin call.
 - **No numeric-claim guard and a truncated critic.** The grounding gate does
   not check figures (none were invented in the 2026-11-30 sample, but nothing
   prevents it), and `_audit_content` sees the CV cut to 2,000 characters.
@@ -1788,6 +1836,11 @@ that pytest tries to resolve as fixtures. Not a regression.
   that opens its own session, starts a browser, or writes files gets a seal —
   and a patch must target the name the code under test *actually looks up*
   (`app.main.AutoApplyAgent`, not `agents.auto_apply_agent.AutoApplyAgent`).
+- **Patch one name with one mechanism.** An autouse fixture used
+  `patch.object` while tests overrode the same function with `monkeypatch`;
+  their undo ran out of order, the stub was "restored" over the real function and
+  leaked into later tests. Autouse stubs use `monkeypatch`, so every override
+  undoes in strict LIFO order.
 - Never `importlib.reload()` a settings module in a test: it replaces the
   shared object and makes unrelated tests order-dependent.
 - Fixtures live in `tests/conftest.py` (`db`, `test_user`, `client`,

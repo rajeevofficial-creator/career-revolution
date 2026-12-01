@@ -97,6 +97,28 @@ LINKEDIN_STALE_AFTER_DAYS = 3
 LINKEDIN_RETRY_AFTER_FAILED_LOGIN_HOURS = 24
 
 
+#: The one browser identity under which LinkedIn session cookies may be used.
+#: A session cookie presented by a browser with another fingerprint is treated
+#: as hijacked and revoked: on 2026-12-01 the portal probe (other user agent, no
+#: stealth) and a diagnostic each presented the session, and LinkedIn ended it —
+#: /feed/ redirected to /login and deleted li_at. The apply run used a random
+#: user agent for LinkedIn jobs. Everything that injects LinkedIn cookies uses
+#: these options and the init script below.
+LINKEDIN_CONTEXT_OPTIONS = {
+    "user_agent": _USER_AGENT,
+    "locale": "en-US",
+    "timezone_id": "Europe/Zurich",
+}
+
+
+async def apply_linkedin_identity(context, cookies) -> None:
+    """Make a Playwright context present LinkedIn cookies as the LinkedIn service
+    does: same init script, then the cookies. The context must have been created
+    with LINKEDIN_CONTEXT_OPTIONS."""
+    await context.add_init_script(_STEALTH_INIT_SCRIPT)
+    if cookies:
+        await context.add_cookies(cookies)
+
 def scheduled_fetch_verdict(row, now) -> Tuple[bool, bool]:
     """(fetch now?, stale?) for one stored session. Pure, so a test can pin it."""
     if row is None or not (row.cookies_enc or (row.linkedin_email_enc and row.linkedin_pw_enc)):
@@ -2186,6 +2208,121 @@ class LinkedInBrowserService:
             return False, f"Browser automation error while posting to LinkedIn: {e}", None
 
 
+
+
+#: Apply buttons that leave LinkedIn, and the Easy Apply button that does not.
+#: Multilingual, as data (§0.1).
+_OFFSITE_APPLY_LABEL = re.compile(
+    r"(?i)(company website|unternehmenswebsite|website des unternehmens|site (web )?de l.entreprise|sito (web )?dell.azienda)")
+_EASY_APPLY_LABEL = re.compile(r"(?i)(easy apply|einfach bewerben|candidature simplifi|candidatura semplificata)")
+
+
+async def resolve_offsite_apply_url(db, user_id: int, job_url: str) -> Dict[str, Any]:
+    """
+    Where LinkedIn's "Apply on company website" actually leads.
+
+    Live 2026-12-01: the button opens a "Share your profile?" dialog whose
+    Continue link is linkedin.com/safety/go/?url=<employer page> (Bavarian Nordic
+    -> a Workday tenant). Tiers, first that yields wins:
+      1. new_tab   — the click opened the employer page directly
+      2. dialog    — the share-profile dialog's Continue link (no click needed)
+      3. network   — an externalApply / redir / safety request the page made
+    Returns {"url", "method", "easy_apply", "note"}. Runs under LinkedIn's own
+    browser identity only (a foreign fingerprint gets the session revoked).
+    """
+    from agents.auto_apply_agent import linkedin_offsite_destination
+    out: Dict[str, Any] = {"url": None, "method": None, "easy_apply": False, "note": ""}
+    row = db.query(LinkedInSession).filter(LinkedInSession.user_id == user_id).first()
+    try:
+        cookies = json.loads(decrypt_value(row.cookies_enc)) if row and row.cookies_enc else None
+    except Exception:
+        cookies = None
+    if not cookies:
+        out["note"] = "no LinkedIn session"
+        return out
+    from playwright.async_api import async_playwright
+    async with async_playwright() as pw:
+        browser = await pw.chromium.launch(headless=True, args=_STEALTH_ARGS)
+        try:
+            ctx = await browser.new_context(viewport={"width": 1280, "height": 900}, **LINKEDIN_CONTEXT_OPTIONS)
+            await apply_linkedin_identity(ctx, cookies)
+            seen: List[str] = []
+            ctx.on("request", lambda r: seen.append(r.url))
+            page = await ctx.new_page()
+            await _stealth.apply_stealth_async(page)
+            await page.goto(job_url, wait_until="domcontentloaded", timeout=40000)
+            await page.wait_for_timeout(4000)
+            labels = await page.evaluate(
+                "() => Array.from(document.querySelectorAll('button, a')).filter(e => e.offsetParent !== null)"
+                ".map(e => ((e.getAttribute('aria-label') || '') + ' ' + (e.innerText || '')).trim()).slice(0, 400)")
+            if any(_EASY_APPLY_LABEL.search(l or "") for l in labels):
+                out.update(easy_apply=True, note="Easy Apply on LinkedIn")
+                return out
+            button = None
+            for loc in (page.locator("button[aria-label], a[aria-label]"),):
+                for i in range(min(await loc.count(), 60)):
+                    el = loc.nth(i)
+                    if _OFFSITE_APPLY_LABEL.search((await el.get_attribute("aria-label")) or ""):
+                        button = el
+                        break
+            if button is None:
+                out["note"] = "no 'Apply on company website' button (signed out, or the posting changed)"
+                return out
+            # Tier 1: the click opens the employer page itself.
+            try:
+                async with ctx.expect_page(timeout=6000) as pinfo:
+                    await button.click()
+                newp = await pinfo.value
+                await newp.wait_for_load_state("domcontentloaded", timeout=15000)
+                dest = linkedin_offsite_destination(newp.url) or (newp.url if "linkedin.com" not in newp.url else None)
+                if dest:
+                    out.update(url=dest, method="new_tab")
+                    return out
+            except Exception:
+                pass
+            await page.wait_for_timeout(1500)
+            # Tier 2: the share-profile dialog's Continue link.
+            hrefs = await page.evaluate(
+                "() => Array.from(document.querySelectorAll('a[href]')).map(a => a.href)"
+                ".filter(h => /safety\\/go|externalApply|\\/redir/i.test(h))")
+            for h in hrefs:
+                dest = linkedin_offsite_destination(h)
+                if dest:
+                    out.update(url=dest, method="dialog")
+                    return out
+            # Tier 3: any redirect the page requested.
+            for u in seen:
+                dest = linkedin_offsite_destination(u)
+                if dest:
+                    out.update(url=dest, method="network")
+                    return out
+            out["note"] = "the employer link was not exposed by any tier"
+            return out
+        finally:
+            await browser.close()
+
+
+def resolve_offsite_apply_url_sync(user_id: int, job_url: str, timeout_s: int = 120) -> Dict[str, Any]:
+    """The resolver from synchronous code: its own thread, loop and DB session."""
+    import concurrent.futures
+    import sys as _sys
+    from app.models.database import SessionLocal
+
+    def _target():
+        loop = asyncio.ProactorEventLoop() if _sys.platform == "win32" else asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        db = SessionLocal()
+        try:
+            return loop.run_until_complete(resolve_offsite_apply_url(db, user_id, job_url))
+        finally:
+            db.close()
+            loop.close()
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=1) as ex:
+        try:
+            return ex.submit(_target).result(timeout=timeout_s)
+        except Exception as e:
+            return {"url": None, "method": None, "easy_apply": False, "note": f"resolver failed: {e}"}
 
 async def run_linkedin_isolated(work):
     """LinkedIn browser work off the server loop (see app/services/isolated.py)."""

@@ -127,7 +127,7 @@ def _no_billable_llm_calls(request):
 
 
 @pytest.fixture(autouse=True)
-def _stub_jit_liveness(request):
+def _stub_jit_liveness(request, monkeypatch):
     """
     Tests must never make outbound HTTP calls implicitly.
 
@@ -146,10 +146,12 @@ def _stub_jit_liveness(request):
     # has already imported `app.main` (avoids heavy top-level import when not needed).
     if "app.main" in sys.modules or "client" in request.fixturenames:
         import app.main as main_module
-        with patch.object(main_module, "_check_job_liveness_jit", return_value=None):
-            yield
-    else:
-        yield
+        # monkeypatch, not patch.object: a test that overrides the same name with
+        # monkeypatch then undoes in strict LIFO order. Mixing the two let the
+        # stub "restore" over the real function and leak into later tests
+        # (test_apply_is_blocked_when_posting_is_closed saw the stub, 2026-12-02).
+        monkeypatch.setattr(main_module, "_check_job_liveness_jit", lambda db, application: None)
+    yield
 
 
 @pytest.fixture(scope="function")
@@ -653,3 +655,13 @@ def _uploads_go_to_a_temp_dir(tmp_path, monkeypatch):
     except Exception:
         pass
     yield
+
+
+@pytest.fixture(autouse=True)
+def _no_real_linkedin_offsite_browser(monkeypatch):
+    """resolve_offsite_apply_url_sync drives a real browser against LinkedIn.
+    Sealed by default ("Easy Apply" keeps older tests' LinkedIn flow); tests
+    that exercise it override this with their own monkeypatch."""
+    import app.services.linkedin_browser as lb
+    monkeypatch.setattr(lb, "resolve_offsite_apply_url_sync",
+                        lambda uid, url, timeout_s=120: {"url": None, "method": None, "easy_apply": True, "note": "sealed"})

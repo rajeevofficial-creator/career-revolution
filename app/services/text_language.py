@@ -42,10 +42,34 @@ def detect_language(text: Optional[str]) -> str:
     return best
 
 
+#: Words that make a "contact" a role or a department, not a person. Live
+#: 2026-12-01: "Dear VP of IT," and "Dear Geschäftsleitung (Executive Board /
+#: Management Board),". A greeting names a person or nobody. Data, not logic.
+_ROLE_WORDS = {
+    "vp", "svp", "evp", "head", "director", "manager", "chief", "officer", "lead", "team", "board",
+    "department", "hr", "recruiting", "recruiter", "recruitment", "talent", "hiring", "acquisition",
+    "people", "human", "resources", "ceo", "cfo", "cio", "cto", "coo", "it", "of", "the",
+    "geschäftsleitung", "geschaeftsleitung", "leitung", "leiter", "leiterin", "abteilung", "personal",
+    "personalabteilung", "direction", "responsable", "équipe", "equipe", "ressources", "humaines",
+    "direzione", "risorse", "umane", "management", "executive",
+}
+
+
+def is_person_name(contact: Optional[str]) -> bool:
+    """True for something like "Sandra Aebi"; False for a role or department."""
+    c = (contact or "").strip()
+    if not c or "(" in c or "/" in c or len(c) > 60:
+        return False
+    tokens = re.findall(r"[A-Za-zÀ-ÖØ-öø-ÿ'.-]+", c)
+    if not (1 <= len(tokens) <= 4):
+        return False
+    return not any(t.lower().strip(".") in _ROLE_WORDS for t in tokens)
+
+
 def salutation(language: str, contact_name: Optional[str] = None) -> str:
     forms = SALUTATIONS.get(language, SALUTATIONS["en"])
     name = (contact_name or "").strip()
-    return forms["named"].format(name=name) if name else forms["generic"]
+    return forms["named"].format(name=name) if is_person_name(name) else forms["generic"]
 
 
 #: Fixed strings around a letter, per language. Data, not branches (§0.1).

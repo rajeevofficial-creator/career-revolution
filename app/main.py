@@ -365,6 +365,16 @@ async def _twice_daily_productive_sources_sync_loop():
         await asyncio.sleep(1800)  # Re-check every 30 minutes
 
 
+def _is_job_room_host(url: str) -> bool:
+    """job-room.ch / work.swiss, by host — never by a substring of the URL."""
+    from urllib.parse import urlparse
+    u = (url or "").strip()
+    if u and "://" not in u:
+        u = "https://" + u
+    host = (urlparse(u).hostname or "").lower()
+    return any(host == d or host.endswith("." + d) for d in ("job-room.ch", "work.swiss"))
+
+
 async def _job_room_fast_lane_once(db) -> None:
     """One fast-lane pass. Runs in its own thread, loop and session."""
     from app.services.ingestion_service import IngestionService
@@ -416,11 +426,13 @@ async def _job_room_fast_lane_once(db) -> None:
 
 async def _job_room_fast_lane_sync_loop():
     """
-    Early-Access Fast-Lane Scheduler for SECO / RAV Job-Room (`job-room.ch`), every
-    JOB_ROOM_FAST_LANE_MINUTES (app/config.py, default 60).
+    Fast-lane sync of the official Swiss public job portal job-room.ch (SECO/RAV),
+    every JOB_ROOM_FAST_LANE_MINUTES (app/config.py, default 60). It reads PUBLIC
+    ads through the public API — no login. RAV-restricted ads (the 5-working-day
+    Stellenmeldepflicht window) are invisible without a RAV-linked account.
     Downloads newly posted Swiss Job-Room vacancies every 30 minutes, persists them into
     `JobOpportunity` via the same Stage-1/Stage-2/Stage-4 `JobFinderAgent` pipeline,
-    and aligns them against active users so they surface with the `🏛️ RAV Pre-Access` badge.
+    and aligns them against active users; they carry the "job-room" badge.
     """
     from app.models.database import SessionLocal, JobSource, JobOpportunity, User
     from agents.job_search_agent.job_finder_agent import JobFinderAgent
@@ -3793,9 +3805,11 @@ async def search_jobs(
                 age_hours = round((datetime.utcnow() - posted_dt).total_seconds() / 3600.0, 1)
             except Exception:
                 age_hours = None
-        url_low = (target_url or "").lower()
-        src_low = src_name.lower()
-        is_early_access = ("job-room.ch" in url_low or "work.swiss" in url_low or "job-room" in src_low or "rav" in src_low or "seco" in src_low)
+        # job-room / work.swiss is the official Swiss public portal (SECO/RAV), by
+        # HOST (§5 invariant 18: '"rav" in source_name' matched "Travel"). It is
+        # NOT early access: restricted RAV-only ads (Stellenmeldepflicht) need a
+        # RAV-linked login, which the app does not use — it sees public ads only.
+        is_official_portal = _is_job_room_host(target_url)
 
         job_id_val = get_f('id')
         app_info = app_by_opp_id.get(job_id_val) or app_by_url.get(target_url)
@@ -3805,11 +3819,12 @@ async def search_jobs(
             "title": get_f('title', 'Unknown Title'),
             "company": company_name,
             "source_name": src_name,
-            "is_early_access": is_early_access,
+            "is_official_portal": is_official_portal,
             "age_hours": age_hours,
             "posted_at": posted_dt.isoformat() if hasattr(posted_dt, 'isoformat') else None,
             "location": get_f('location', 'Unknown Location'),
-            "job_type": get_f('job_type', 'Permanent'),
+            # Unknown is unknown (§5 invariant 2): never displayed as "Permanent".
+            "job_type": get_f('job_type', None),
             "work_mode": get_f('work_mode', 'Hybrid'),
             "experience_level": get_f('experience_level', 'Mid-Senior Level'),
             "seniority_code": sen.get("seniority_tier") or sen.get("seniority_code"),
@@ -4030,10 +4045,20 @@ async def create_application(
         return existing
 
     application_url = app_data.application_url
-    if not application_url and job_opp_id:
-        opp = db.query(JobOpportunity).filter(JobOpportunity.id == job_opp_id).first()
-        if opp:
-            application_url = opp.application_url
+    opp = db.query(JobOpportunity).filter(JobOpportunity.id == job_opp_id).first() if job_opp_id else None
+    if not application_url and opp:
+        application_url = opp.application_url
+
+    # The same role at the same employer, listed elsewhere under another name
+    # ("EY (Ernst & Young AG)" vs "EY Switzerland Jobs"), is not a new application.
+    if opp is not None:
+        from app.services.application_status import find_duplicate_application
+        dup = find_duplicate_application(db, current_user.id, opp.company, opp.title)
+        if dup is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=f"You already have an application for this role at this employer: #{dup.id} ({dup.status}).",
+            )
 
     new_app = JobApplication(
         user_id=current_user.id,
@@ -4106,11 +4131,51 @@ async def prepare_application_materials(
             detail=f"This job is no longer open ({liveness_warning.get('reason')}). Nothing was generated; it is marked Job closed.",
         )
 
+    # Where would this application be submitted? Resolve it BEFORE spending
+    # model calls on a CV and letter: a listing that leads to no employer portal
+    # (jobscout24, jobwinner) cost ~7 calls each and then stopped as
+    # [consolidator_unresolved] (2026-11-30, three of five in one batch).
+    # Resolution is HTTP only; it sets the status itself when it stops.
+    manual_channel = None
+    if AutoApplyAgent is not None and not pasted_desc:
+        target_url = (application.application_url or "").strip()
+        if not target_url and application.job_opportunity_id:
+            job = db.query(JobOpportunity).filter(JobOpportunity.id == application.job_opportunity_id).first()
+            target_url = (job.application_url or "") if job else ""
+        if target_url:
+            try:
+                resolved = await asyncio.to_thread(AutoApplyAgent(db)._resolve_target, application, target_url)
+            except Exception as e:
+                resolved = {"stop": None}
+                logger.warning(f"Target resolution before prepare skipped for app {application.id}: {e}")
+            if resolved.get("stop"):
+                db.commit()
+                db.refresh(application)
+                msg = (application.intervention_message or "")
+                # Dead ends get no documents: an unresolvable listing or a closed job.
+                # A manual channel (apply by e-mail, phone, jobs.ch's own portal)
+                # still needs the CV and letter — that is how the user applies.
+                if application.status == "closed" or "[consolidator_unresolved]" in msg:
+                    raise HTTPException(
+                        status_code=409,
+                        detail=(f"Nothing was generated: {resolved['stop'].get('message', 'this listing cannot be applied to automatically')} "
+                                f"(status: {application.status})."),
+                    )
+                manual_channel = (application.status, application.intervention_message)
+
     agent = JobPreparationAgent(db)
     result = await agent.prepare_application(
         current_user.id, application.id,
         job_description_override=pasted_desc or None
     )
+    if manual_channel and result.get("status") != "error":
+        # Documents are ready; the application is still one the user sends by hand.
+        db.refresh(application)
+        if application.status != "needs_review":
+            application.status, application.intervention_message = manual_channel
+            db.commit()
+        result["manual_channel"] = manual_channel[1]
+        return result
 
     if result["status"] == "error":
         # "description_required" is a user-actionable error (not a server fault) — use 422
@@ -5215,7 +5280,7 @@ from app.models.schemas import (
     AutoApplyAccountCreate, AutoApplyAccountResponse,
     InterventionRequest,
 )
-from app.utils.security import encrypt_value, decrypt_value, mask_password
+from app.utils.security import encrypt_value, decrypt_value, mask_password, is_encrypted_at_rest
 
 
 from app.services.portal_defaults import DEFAULT_PORTAL_QUESTIONNAIRE, PROFILE_OWNED_KEYS  # one table (§0.5)
@@ -5227,7 +5292,8 @@ def _parse_portal_defaults(creds: Optional[AutoApplyCredential]) -> Dict[str, An
         try:
             raw = creds.other_credentials_enc
             try:
-                raw = decrypt_value(raw) or raw
+                # Plain JSON is not a token: decrypting it logged a false "Decryption failed".
+                raw = (decrypt_value(raw) or raw) if is_encrypted_at_rest(raw) else raw
             except Exception:
                 pass
             parsed = json.loads(raw)

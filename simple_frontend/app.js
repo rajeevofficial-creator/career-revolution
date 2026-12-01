@@ -4323,7 +4323,7 @@ async function loadJobFinder(page = 1) {
             <div class="row">
         `;
         jobs.forEach(job => {
-            const jfSpeedBadge = computeSpeedBadge('', job.posted_at || job.first_seen, !!job.is_early_access);
+            const jfSpeedBadge = computeSpeedBadge('', job.posted_at || job.first_seen, !!job.is_official_portal);
             const appStatus = job.application_status || null;
             const isAlreadyApplied = appStatus && ['applied', 'interviewing', 'offered'].includes(appStatus);
             const isPrepared = appStatus && ['prepared', 'needs_review', 'applying'].includes(appStatus);
@@ -7207,10 +7207,10 @@ async function validateLinkedInLiveness(btn) {
 }
 window.validateLinkedInLiveness = validateLinkedInLiveness;
 
-function computeSpeedBadge(postedText, firstSeenIso, isEarlyAccess = false) {
+function computeSpeedBadge(postedText, firstSeenIso, isOfficialPortal = false) {
     let badges = '';
-    if (isEarlyAccess) {
-        badges += `<span class="badge bg-warning text-dark border border-dark-subtle ms-1" style="font-size:0.65rem;" title="Swiss SECO / RAV Official Job-Room — 5-day legal early access before public job portals (Stellenmeldepflicht)"><i class="fas fa-landmark me-1"></i>RAV Pre-Access</span>`;
+    if (isOfficialPortal) {
+        badges += `<span class="badge bg-warning text-dark border border-dark-subtle ms-1" style="font-size:0.65rem;" title="Listed on job-room.ch, the official Swiss public job portal (SECO/RAV). Public listing — often published here before other portals. RAV-restricted early-access ads are not visible to the app."><i class="fas fa-landmark me-1"></i>job-room</span>`;
     }
     const txt = (postedText || '').toLowerCase();
     if (txt.includes('minute') || txt.includes('just now') || /\b[12]\s*hour/.test(txt)) {

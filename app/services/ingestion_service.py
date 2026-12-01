@@ -17,6 +17,7 @@ import logging
 import requests
 import asyncio
 import re
+import time
 from datetime import datetime
 from html import unescape
 from typing import List, Dict, Any, Optional, Tuple
@@ -96,6 +97,57 @@ def _parse_api_date(value: Any) -> Optional[datetime]:
     return dt if 2000 < dt.year < 2100 else None
 
 
+#: A page whose ads are at least this share already in the catalogue means the
+#: sync has caught up with what an earlier run captured.
+KNOWN_SHARE_TO_STOP = 0.9
+
+
+def catalogue_page_already_known(page_results) -> bool:
+    """True when most of this page is already in the catalogue (one IN query).
+    Shared by every incrementally paged source (job-room, jobs.ch)."""
+    urls = [r.url for r in page_results if getattr(r, "url", None)]
+    if not urls:
+        return False
+    try:
+        from app.models.database import SessionLocal, JobOpportunity
+        db = SessionLocal()
+        try:
+            known = db.query(JobOpportunity.application_url).filter(JobOpportunity.application_url.in_(urls)).count()
+        finally:
+            db.close()
+    except Exception:
+        return False
+    return known / len(urls) >= KNOWN_SHARE_TO_STOP
+
+
+
+#: Portals read through their own JSON API, keyed by registered host.
+#: jobcloud.ch is JobCloud's corporate site (jobup's owner).
+_PORTAL_API_HOSTS = {
+    "jobs.ch": "jobs.ch",
+    "jobup.ch": "jobup",
+    "jobcloud.ch": "jobup",
+    "job-room.ch": "job-room",
+    "work.swiss": "job-room",
+}
+#: Portals whose capture pages incrementally (and so needs a longer timeout).
+PAGED_PORTALS = {"jobs.ch", "job-room"}
+
+
+def portal_api_for(url: Optional[str]) -> Optional[str]:
+    """The portal API serving this source URL, by host — or None.
+
+    "www.jobs.ch" and "jobs.ch" are jobs.ch; "itjobs.ch", "financejobs.ch" and
+    "jobs.chmedia.ch" are not (§5 invariant 18)."""
+    u = (url or "").strip()
+    if u and "://" not in u:
+        u = "https://" + u
+    host = (urlparse(u).hostname or "").lower()
+    for domain, portal in _PORTAL_API_HOSTS.items():
+        if host == domain or host.endswith("." + domain):
+            return portal
+    return None
+
 class IngestionService:
     """Fetch job listings from all active sources in the DB."""
 
@@ -124,12 +176,17 @@ class IngestionService:
         """
         url_lower = source_url.lower()
 
-        # Tier 1 — Portal JSON APIs (instant, structured)
-        if "jobs.ch" in url_lower:
+        # Tier 1 — Portal JSON APIs (instant, structured), by HOST (§5 inv. 18).
+        # '"jobs.ch" in url' routed itjobs.ch, ict-jobs.ch, financejobs.ch,
+        # pharmajobs.ch, publicjobs.ch, swissdevjobs.ch, tech-jobs.ch,
+        # zentralschweizjobs.ch and jobs.chmedia.ch to the jobs.ch API: their
+        # own boards were never read, and each run queried jobs.ch ten times.
+        portal = portal_api_for(source_url)
+        if portal == "jobs.ch":
             return await self._ingest_jobs_ch(location_filter, keyword)
-        if "jobup.ch" in url_lower or "jobcloud.ch" in url_lower:
+        if portal == "jobup":
             return await self._ingest_jobup(location_filter, keyword)
-        if "job-room.ch" in url_lower or "work.swiss" in url_lower:
+        if portal == "job-room":
             return await self._ingest_job_room(location_filter, keyword)
 
         # Tier 2 — ATS Public APIs (structured, no scraping needed)
@@ -167,12 +224,19 @@ class IngestionService:
         """
         semaphore = asyncio.Semaphore(max_concurrent)
         PER_SOURCE_TIMEOUT = 60  # seconds — prevents any one source hanging the whole pipeline
+        # A paged portal stops itself at PAGED_SOURCE_BUDGET_S and returns what
+        # it read; cancelling it from outside DISCARDS everything collected.
+        # Measured 2026-12-01: jobs.ch hit the 60 s limit on page ~30 and the
+        # run kept none of its ~3,000 ads.
+        from app.config import PAGED_SOURCE_BUDGET_S
+        PAGED_SOURCE_TIMEOUT = PAGED_SOURCE_BUDGET_S + 30
 
         async def safe_ingest(src):
             async with semaphore:
                 try:
                     # If keyword search is available and source is a portal API, query for each target keyword
                     kw_to_use = keywords[0] if keywords and isinstance(keywords, list) and len(keywords) > 0 else ""
+                    limit = PAGED_SOURCE_TIMEOUT if portal_api_for(src["url"]) in PAGED_PORTALS else PER_SOURCE_TIMEOUT
                     return await asyncio.wait_for(
                         self.ingest_from_source(
                             src["name"], src["url"], src.get("source_type", ""),
@@ -180,10 +244,10 @@ class IngestionService:
                             location_filter=location_filter,
                             keyword=kw_to_use,
                         ),
-                        timeout=PER_SOURCE_TIMEOUT,
+                        timeout=limit,
                     )
                 except asyncio.TimeoutError:
-                    logger.warning(f"Ingestion timed out after {PER_SOURCE_TIMEOUT}s: {src['name']} ({src['url']})")
+                    logger.warning(f"Ingestion timed out after {limit}s: {src['name']} ({src['url']})")
                     return []
                 except Exception as e:
                     logger.error(f"Ingestion failed for {src['name']}: {e}")
@@ -203,68 +267,79 @@ class IngestionService:
     # ── Tier 1: Portal JSON APIs ───────────────────────────────────────────────
 
     async def _ingest_jobs_ch(self, location: str = "", keyword: str = "") -> List[SearchResult]:
-        """Jobs.ch internal search API — returns up to 100 jobs per call."""
-        url = "https://job-search-api.jobs.ch/search?rows=100&publication-date=7d"
+        """
+        jobs.ch public search API — every ad published in the last 7 days,
+        newest first, paged incrementally.
+
+        Measured 2026-12-02: 40,402 ads in 7 days; the capture read ONE page of
+        100 (0.25%) and made a detail-API call per ad to find the employer link.
+        Now it pages until a page is already in the catalogue, jobs.ch runs out,
+        or JOBS_CH_MAX_PAGES. The listing is what is published (§5 Stage 1): the
+        employer link is resolved at apply time by AutoApplyAgent._resolve_target
+        through the same API (§0.14), once, when it matters.
+        """
+        from app.config import JOBS_CH_MAX_PAGES
+        base = "https://job-search-api.jobs.ch/search?rows=100&publication-date=7d&sort=date"
         if keyword:
-            url += f"&term={quote_plus(keyword)}"
+            base += f"&term={quote_plus(keyword)}"
         if location and location.lower() not in ("switzerland", ""):
             loc = "Geneva" if "romandie" in location.lower() else location
-            url += f"&location={quote_plus(loc)}"
+            base += f"&location={quote_plus(loc)}"
 
         headers = {
             "User-Agent": self.user_agent,
             "Accept": "application/json",
             "Referer": "https://www.jobs.ch/",
         }
+        loop = asyncio.get_event_loop()
+        results: List[SearchResult] = []
+        from app.config import PAGED_SOURCE_BUDGET_S
+        pages_read, total, stop_reason = 0, None, "page cap"
+        started = time.monotonic()
         try:
-            loop = asyncio.get_event_loop()
-            resp = await loop.run_in_executor(
-                None, lambda: requests.get(url, headers=headers, timeout=15)
-            )
-            if resp.status_code != 200:
-                return []
-            results = []
-            for doc in resp.json().get("documents", []):
-                job_id = doc.get("id")
-                if not job_id:
-                    continue
-                title = doc.get("title", "Unknown")
-                company = doc.get("company", {}).get("name", "Unknown")
-                place = doc.get("place", "Switzerland")
-                # publicationDate was already being read and formatted into the
-                # snippet for display, then discarded as data — which is why
-                # 96% of stored jobs had no posted_at.
-                published = _parse_api_date(doc.get("publicationDate"))
-                # Resolve jobs.ch consolidator listing to its real employer ATS URL
-                # (`application_url` / `external_url`) at ingestion time whenever the detail API
-                # provides one, so the database stores the employer's actual application portal!
-                dest_url = f"https://www.jobs.ch/en/vacancies/detail/{job_id}/"
-                try:
-                    from app.services import consolidator_resolver as cr
-                    ad_info = cr.fetch_jobs_ch_ad(str(job_id))
-                    if ad_info and ad_info.is_open is False:
+            for page_no in range(1, max(1, JOBS_CH_MAX_PAGES) + 1):
+                if time.monotonic() - started > PAGED_SOURCE_BUDGET_S:
+                    stop_reason = "time budget"
+                    break
+                url = f"{base}&page={page_no}"
+                resp = await loop.run_in_executor(None, lambda u=url: requests.get(u, headers=headers, timeout=15))
+                if resp.status_code != 200:
+                    stop_reason = f"HTTP {resp.status_code}"
+                    break
+                data = resp.json()
+                pages_read += 1
+                total = data.get("totalHits", total)
+                page_results: List[SearchResult] = []
+                for doc in data.get("documents", []):
+                    job_id = doc.get("id")
+                    if not job_id:
                         continue
-                    if ad_info and ad_info.apply_url:
-                        dest_url = ad_info.apply_url
-                except Exception:
-                    pass
-                results.append(SearchResult(
-                    title=title,
-                    company=company,
-                    url=dest_url,
-                    snippet=f"{place} · {doc.get('publicationDate', '')}",
-                    source="api_jobs.ch",
-                    location=place,
-                    description=_clean_api_description(
-                        doc.get("text") or doc.get("description")
-                    ),
-                    posted_at=published,
-                ))
-            logger.info(f"jobs.ch API: {len(results)} results")
+                    place = doc.get("place") or ""
+                    page_results.append(SearchResult(
+                        title=doc.get("title") or "Unknown",
+                        company=(doc.get("company") or {}).get("name") or None,   # never the source (inv. 6)
+                        url=f"https://www.jobs.ch/en/vacancies/detail/{job_id}/",
+                        snippet=f"{place} · {doc.get('publicationDate', '')}",
+                        source="api_jobs.ch",
+                        location=place,
+                        description=_clean_api_description(doc.get("text") or doc.get("description")),
+                        # publicationDate is a real source signal (invariant 10).
+                        posted_at=_parse_api_date(doc.get("publicationDate")),
+                    ))
+                results.extend(page_results)
+                num_pages = data.get("numPages") or 0
+                if not page_results or (num_pages and page_no >= num_pages):
+                    stop_reason = "end of results"
+                    break
+                if catalogue_page_already_known(page_results):
+                    stop_reason = "reached ads already captured"
+                    break
+            logger.info(f"jobs.ch API: {len(results)} ads from {pages_read} page(s) of {total or '?'} "
+                        f"published in 7 days — stopped: {stop_reason}")
             return results
         except Exception as e:
-            logger.error(f"jobs.ch API error: {e}")
-            return []
+            logger.error(f"jobs.ch API error after {pages_read} page(s): {e}")
+            return results
 
     async def _ingest_jobup(self, location: str = "", keyword: str = "") -> List[SearchResult]:
         """Jobup.ch / JobCloud API."""
@@ -310,19 +385,23 @@ class IngestionService:
 
     async def _ingest_job_room(self, location: str = "", keyword: str = "") -> List[SearchResult]:
         """
-        SECO / RAV Official Swiss Job-Room (job-room.ch) — Swiss Federal 5-day
-        early-access portal (Stellenmeldepflicht Art. 21a AVG).
-        Downloads the broad IT & Management early-access feed via Job-Room's public
+        SECO / RAV official Swiss public job portal (job-room.ch). Reads PUBLIC
+        ads only (`displayRestricted: False`, no login): the ads reserved for
+        RAV-registered job seekers for 5 working days (Stellenmeldepflicht,
+        Art. 21a AVG) are invisible without a RAV-linked account, so this is not
+        an early-access feed. Downloads recent ads via Job-Room's public
         `jobadservice` REST API (with Playwright SPA interception fallback if blocked),
         returning full job descriptions and exact publication dates so the 4-Stage
         JobFinderAgent pipeline can filter, refine, and align every posting.
         """
-        api_url = "https://www.job-room.ch/jobadservice/api/jobAdvertisements/_search?page=0&size=80&sort=date_desc"
-        search_keywords = (
-            [keyword]
-            if keyword and keyword.strip()
-            else ["IT", "Informatik", "Director", "Head of IT", "CIO", "CTO", "Digital", "Cloud", "AI", "ServiceNow", "SAP", "Project Manager"]
-        )
+        from app.config import JOB_ROOM_PAGE_SIZE, JOB_ROOM_MAX_PAGES
+        api_base = "https://www.job-room.ch/jobadservice/api/jobAdvertisements/_search"
+        # Capture records what is PUBLISHED (§5 Stage 1); relevance is decided per
+        # user by eligibility and alignment. A keyword filter here is the wrong
+        # layer: a fixed IT list was one user's field (2,441 of 12,576 ads a week),
+        # and the users' own titles as phrases found only 33. An explicit keyword
+        # (a manual search) is still honoured.
+        search_keywords = [keyword.strip()] if keyword and keyword.strip() else []
         payload = {
             "workloadPercentageMin": 50,
             "workloadPercentageMax": 100,
@@ -382,18 +461,45 @@ class IngestionService:
                 ))
             return out
 
+        # Incremental paging, newest first: stop at the page where the ads are
+        # already in the catalogue, when job-room runs out, or at the page cap.
+        # It read one page of 80 and never paged — every sync after a gap
+        # (downtime, a failed hour) silently lost everything beyond page 1.
+        api_url = f"{api_base}?page=0&size={JOB_ROOM_PAGE_SIZE}&sort=date_desc"   # also used by the browser fallback
         try:
             loop = asyncio.get_event_loop()
-            resp = await loop.run_in_executor(
-                None, lambda: requests.post(api_url, json=payload, headers=headers, timeout=12)
-            )
-            if resp.status_code == 200:
+            collected: List[SearchResult] = []
+            from app.config import PAGED_SOURCE_BUDGET_S
+            pages_read, total_reported, stop_reason = 0, None, "page cap"
+            started = time.monotonic()
+            for page_no in range(max(1, JOB_ROOM_MAX_PAGES)):
+                if time.monotonic() - started > PAGED_SOURCE_BUDGET_S:
+                    stop_reason = "time budget"
+                    break
+                url_p = f"{api_base}?page={page_no}&size={JOB_ROOM_PAGE_SIZE}&sort=date_desc"
+                resp = await loop.run_in_executor(
+                    None, lambda u=url_p: requests.post(u, json=payload, headers=headers, timeout=15))
+                if resp.status_code != 200:
+                    stop_reason = f"HTTP {resp.status_code}"
+                    break
+                pages_read += 1
+                total_reported = resp.headers.get("x-total-count") or total_reported
                 data = resp.json()
                 items = data if isinstance(data, list) else data.get("content", data.get("jobAdvertisements", []))
-                results = _parse_job_room_items(items)
-                if results:
-                    logger.info(f"SECO Job-Room API: {len(results)} results")
-                    return results
+                page_results = _parse_job_room_items(items)
+                collected.extend(page_results)
+                if len(items or []) < JOB_ROOM_PAGE_SIZE:
+                    stop_reason = "end of results"
+                    break
+                if catalogue_page_already_known(page_results):
+                    stop_reason = "reached ads already captured"
+                    break
+            if collected:
+                logger.info(f"SECO Job-Room API: {len(collected)} ads from {pages_read} page(s) "
+                            f"of {total_reported or '?'} published in 7 days — stopped: {stop_reason}")
+                self.last_job_room_stats = {"ads": len(collected), "pages": pages_read,
+                                            "total_reported": total_reported, "stop_reason": stop_reason}
+                return collected
         except Exception as e:
             logger.debug(f"Job-Room direct HTTP API query skipped ({e}); trying Playwright XHR capture")
 
