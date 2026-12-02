@@ -28,6 +28,14 @@ def _run_sync(coro):
     raise RuntimeError("Coroutine yielded unexpectedly")
 
 
+#: A real posting is at least MIN_DESCRIPTION_CHARS long; the market corpus
+#: ignores fragments. Neutral filler: no AI and no management terms.
+FULL_TEXT_FILLER = (" The position is based in our office with regular collaboration across "
+                    "teams. You bring several years of relevant experience, a structured way "
+                    "of working and good communication in German and English. We look "
+                    "forward to receiving your complete application documents.")
+
+
 def test_build_cohort_finds_all_management_roles_mentioning_ai(db, test_user, job_source):
     # Create 3 live jobs:
     # 1. Management title + AI in description -> should match
@@ -36,7 +44,7 @@ def test_build_cohort_finds_all_management_roles_mentioning_ai(db, test_user, jo
         title="Head of IT Operations & Transformation",
         company="Roche",
         location="Basel",
-        description="Lead global IT operations and drive Generative AI and Copilot adoption across enterprise workflows. IT Strategy and vendor management.",
+        description="Lead global IT operations and drive Generative AI and Copilot adoption across enterprise workflows. IT Strategy and vendor management." + FULL_TEXT_FILLER,
         application_url="https://example.com/job/1",
         experience_level="Director",
         is_live=True,
@@ -47,7 +55,7 @@ def test_build_cohort_finds_all_management_roles_mentioning_ai(db, test_user, jo
         title="Director of Accounting",
         company="Novartis",
         location="Basel",
-        description="Manage statutory financial reporting and tax compliance across EMEA.",
+        description="Manage statutory financial reporting and tax compliance across EMEA." + FULL_TEXT_FILLER,
         application_url="https://example.com/job/2",
         experience_level="Director",
         is_live=True,
@@ -58,7 +66,7 @@ def test_build_cohort_finds_all_management_roles_mentioning_ai(db, test_user, jo
         title="Junior Intern Machine Learning",
         company="ETH Spin-off",
         location="Zurich",
-        description="Internship working on LLM prompts and Python scripts.",
+        description="Internship working on LLM prompts and Python scripts." + FULL_TEXT_FILLER,
         application_url="https://example.com/job/3",
         experience_level="Entry",
         is_live=True,

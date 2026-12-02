@@ -32,7 +32,7 @@ import os
 import json
 
 from app.models.database import get_db, init_db, User, UserDocument, UserProfile, JobOpportunity, JobSource, JobApplication, JobMatch
-from sqlalchemy import or_, and_, func, not_
+from sqlalchemy import or_, and_, func, not_, case
 from app.models.schemas import (
     UserCreate, UserResponse, Token, UserLogin, 
     ProfileResponse, DocumentCreate, DocumentResponse, DocumentType,
@@ -53,7 +53,7 @@ from app.services import upload_validation
 from app.services.profile import ProfileService
 from app.services.password_reset import PasswordResetService
 from app.services.job_refinement import ASSUMED as REFINE_ASSUMED
-from app.config import ALIGNMENT_SCORE_FLOOR
+from app.config import ALIGNMENT_SCORE_FLOOR, MIN_DESCRIPTION_CHARS, FRESH_JOB_DAYS
 from app.services.country_resolver import (
     SUPPORTED_COUNTRIES,
     ISO_CODES,
@@ -376,52 +376,38 @@ def _is_job_room_host(url: str) -> bool:
 
 
 async def _job_room_fast_lane_once(db) -> None:
-    """One fast-lane pass. Runs in its own thread, loop and session."""
+    """One fast-lane pass. Runs in its own thread, loop and session.
+
+    Only the frequency is special. Storage, refinement and detail capture are
+    the full crawl's own (job_store.store_postings): this lane used to keep its
+    own insert loop with no storage filters, no refinement and no capture.
+    """
     from app.services.ingestion_service import IngestionService
-    from app.services.posting_capture import DATE_EXACT, DATE_ESTIMATED
-    from agents.job_search_agent.job_finder_agent import JobFinderAgent, clean_job_title
-    jr_source = (db.query(JobSource)
-                 .filter(JobSource.url.ilike("%job-room.ch%"), JobSource.is_active == True).first())
-    if not jr_source:
+    from app.services.job_store import store_postings
+    from agents.job_search_agent.job_finder_agent import JobFinderAgent
+    # The productive job-room row, deterministically: "the first active row"
+    # split job-room's jobs across two registry rows (82 and 399).
+    rows = [s for s in db.query(JobSource).filter(JobSource.is_active == True).all()
+            if _is_job_room_host(s.url)]
+    if not rows:
         return
+    rows.sort(key=lambda s: (s.maturity_level != "qualified", s.id))
+    jr_source = rows[0]
     raw_results = await IngestionService()._ingest_job_room(location="Switzerland", keyword="")
     if not raw_results:
         return
-    finder = JobFinderAgent(db)
     now = datetime.utcnow()
-    urls = [r.url for r in raw_results if r.url]
-    # One query for every posting, not one per posting (§0.4).
-    existing_by_url = {j.application_url: j for j in
-                       db.query(JobOpportunity).filter(JobOpportunity.application_url.in_(urls)).all()} if urls else {}
-    new_cnt = 0
-    for r in raw_results:
-        if not r.url:
-            continue
-        existing = existing_by_url.get(r.url)
-        if not existing:
-            meta = finder._detect_job_metadata(r.title or "", r.description or r.snippet or "")
-            db.add(JobOpportunity(
-                user_id=None, source_id=jr_source.id,
-                title=clean_job_title(r.title)[:500] or "Unknown",
-                company=(r.company or "Swiss Employer (RAV Job-Room)")[:255],
-                location=(r.location or "Switzerland")[:255],
-                job_type=meta.get("job_type"), work_mode=meta.get("work_mode"),
-                experience_level=meta.get("experience_level"),
-                application_url=r.url, description=r.description or None, posted_at=r.posted_at,
-                date_confidence=DATE_EXACT if r.posted_at else DATE_ESTIMATED,
-                is_live=True, first_seen_at=now, last_seen_at=now,
-            ))
-            new_cnt += 1
-        else:
-            existing.last_seen_at = now
-            if r.description and len(r.description) > len(existing.description or ""):
-                existing.description = r.description
+    finder = JobFinderAgent(db)
+    stored = store_postings(db, raw_results, country=jr_source.country,
+                            default_source_id=jr_source.id, now=now)
+    if stored.needs_capture:
+        await finder._capture_posting_details(stored.needs_capture, country=jr_source.country)
     jr_source.jobs_last_run = len(raw_results)
     jr_source.last_productive_at = now
     db.commit()
     for u in db.query(User).filter(User.is_active == True).all():
         await finder.align_jobs_to_user(u.id)
-    logger.info(f"[Job-Room 30m Fast-Lane] Synced {len(raw_results)} postings ({new_cnt} new) & aligned to users")
+    logger.info(f"[Job-Room fast lane] {len(raw_results)} postings — {stored.as_dict()}")
 
 
 async def _job_room_fast_lane_sync_loop():
@@ -566,6 +552,11 @@ def _request_realign(db: Session, user_id: int, reason: str) -> None:
         logger.debug(f"Re-align after '{reason}' for user {user_id}: {outcome}")
     except Exception as e:
         logger.warning(f"Could not request re-align for user {user_id}: {e}")
+
+
+def _fresh_cutoff() -> datetime:
+    """Jobs published (or first seen) after this rank first in My Matches."""
+    return datetime.utcnow() - timedelta(days=FRESH_JOB_DAYS)
 
 
 def _effective_posted_at():
@@ -3527,6 +3518,7 @@ async def search_jobs(
             JobMatch.job_opportunity_id == JobOpportunity.id
         ).filter(
             JobOpportunity.is_live == True,
+            func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS,
             JobMatch.user_id == current_user.id,
             or_(JobMatch.is_eligible == True, JobMatch.is_eligible.is_(None)),
             JobMatch.alignment_score.isnot(None),
@@ -3537,7 +3529,10 @@ async def search_jobs(
             JobMatch,
             and_(JobMatch.job_opportunity_id == JobOpportunity.id, JobMatch.user_id == current_user.id)
         ).filter(
-            JobOpportunity.is_live == True
+            JobOpportunity.is_live == True,
+            # A job without its full text is held back until capture completes
+            # it (job_store); it is not a job the user can judge or apply to.
+            func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS,
         )
         
     # Apply Source-Level Country Filter (Scalability Fix)
@@ -3545,7 +3540,13 @@ async def search_jobs(
         query = query.join(JobSource, JobOpportunity.source_id == JobSource.id).filter(JobSource.country == source_country)
         
     if filter_type == "recommended":
-        query = query.order_by(JobMatch.alignment_score.desc(), _effective_posted_at().desc())
+        # Fresh first, then fit. Age never closes a job (job_retention) — it
+        # ranks one: jobs published (or first seen) within FRESH_JOB_DAYS come
+        # before older open jobs, which stay listed further down. Within each
+        # band the best fit leads.
+        fresh = case((_effective_posted_at() >= _fresh_cutoff(), 1), else_=0)
+        query = query.order_by(None).order_by(
+            fresh.desc(), JobMatch.alignment_score.desc(), _effective_posted_at().desc())
     else:
         # Newest first by best-known publication date, so Market Discovery and
         # the recency filter agree about what "new" means.
@@ -3867,6 +3868,12 @@ async def search_jobs(
         "size": size,
         "pages": (total + size - 1) // size,
         "empty_reason": empty_reason,
+        # Live jobs held back until detail capture brings their full text — so
+        # a short list is explained, not a mystery (§0.2 rule 7).
+        "awaiting_full_text": db.query(func.count(JobOpportunity.id)).filter(
+            JobOpportunity.is_live == True,
+            or_(JobOpportunity.description.is_(None),
+                func.length(JobOpportunity.description) < MIN_DESCRIPTION_CHARS)).scalar() or 0,
     }
 
 # NOTE: a second POST /jobs/score handler (`trigger_job_scoring`) previously
@@ -4011,30 +4018,21 @@ async def create_application(
                 db.add(manual_source)
                 db.flush()
 
-            # Extracted fallback title and company from URL if not given
-            url_lower = app_data.application_url.lower()
-            inferred_title = app_data.job_title or "Position"
-            inferred_company = app_data.company_name or "Company"
-
-            if inferred_company == "Company":
-                if "linkedin.com" in url_lower:
-                    inferred_company = "LinkedIn Opportunity"
-                elif "jobs.ch" in url_lower:
-                    inferred_company = "Jobs.ch Opportunity"
-                elif "jobup.ch" in url_lower:
-                    inferred_company = "Jobup.ch Opportunity"
-
-            new_opp = JobOpportunity(
-                source_id=manual_source.id,
-                title=inferred_title,
-                company=inferred_company,
-                location="Switzerland",
-                application_url=app_data.application_url,
-                is_live=True,
-            )
-            db.add(new_opp)
-            db.flush()
-            job_opp_id = new_opp.id
+            # Through the one storage path (job_store), like every captured
+            # posting: refined when it has text, queued for detail capture when
+            # not. A user-added job is admitted on the user's word — the
+            # posting-shape gate is for scraped noise. No placeholder employer
+            # ("LinkedIn Opportunity") and no literal country (§0.1, invariant 6).
+            from app.services.discovery_engine import SearchResult
+            from app.services.job_store import store_postings
+            stored = store_postings(db, [SearchResult(
+                title=app_data.job_title or "Position", url=app_data.application_url,
+                snippet="", source="manual", source_db_id=manual_source.id,
+                company=app_data.company_name or None)],
+                country=manual_source.country, default_source_id=manual_source.id,
+                admit_all=True)
+            job_opp_id = stored.new_ids[0] if stored.new_ids else db.query(JobOpportunity.id).filter(
+                JobOpportunity.application_url == app_data.application_url).scalar()
 
     # Check for existing application to avoid duplicates
     existing = db.query(JobApplication).filter(
@@ -5094,9 +5092,8 @@ async def run_linkedin_audit(
     user_cap_codes = set(user_caps.keys())
 
     # Sample recent active jobs to rank top L2 capabilities in the Swiss market
-    active_jobs = db.query(JobOpportunity).filter(
-        JobOpportunity.is_live == True
-    ).order_by(JobOpportunity.first_seen_at.desc()).limit(150).all()
+    from app.services.job_retention import market_corpus
+    active_jobs = market_corpus(db).order_by(JobOpportunity.first_seen_at.desc()).limit(150).all()
 
     market_cap_counts: Dict[str, int] = {}
     for j in active_jobs:

@@ -543,6 +543,10 @@ def _no_real_notifications():
     Not built on `monkeypatch` (see _no_real_linkedin_guest_api).
     """
     import os
+    # Import first, blank second: app.main runs load_dotenv(override=True), so its
+    # first import put the real token back after this fixture had blanked it — the
+    # first test of every run was unsealed (measured 2026-12-02).
+    import app.main  # noqa: F401
     blank = {k: "" for k in ("TELEGRAM_BOT_TOKEN", "TELEGRAM_CHAT_ID", "CALLMEBOT_API_KEY",
                              "TWILIO_ACCOUNT_SID", "TWILIO_AUTH_TOKEN", "WHATSAPP_PHONE")}
     with patch.dict(os.environ, blank):

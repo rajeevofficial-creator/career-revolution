@@ -262,6 +262,44 @@ GENERIC_SECTION_TITLES = {
 }
 
 
+def refusal_reason(title: str, url: str, source: Optional[str],
+                   country: Optional[str]) -> Optional[str]:
+    """Why a captured candidate is not a posting, or None to admit it.
+
+    The one storage gate (job_store.store_postings) — every capture path goes
+    through it, whatever the source or the frequency of the fetch. Each rule
+    names evidence (invariant 23); none is a substring guess.
+    """
+    t_lower = (title or "").lower()
+    u_lower = (url or "").lower()
+    if junk_reason(title, url):
+        return "junk"
+    t_clean = t_lower.strip()
+    if (t_clean.endswith(" jobs") or " jobs in " in t_clean
+            or "saved jobs" in t_clean or "all jobs" in t_clean):
+        return "category_page"
+    if ("nigelfrank.com/microsoft-" in u_lower or "/mypage/saved-jobs" in u_lower
+            or "germantechjobs.de/jobs/" in u_lower):
+        return "category_page"
+    # A scraped job CARD rather than a title (24 US jobs from one source once).
+    if len(title or "") > MAX_TITLE_CHARS or RELATIVE_DATE_IN_TITLE.search(title or ""):
+        return "card_not_title"
+    if re.search(r"[一-鿿぀-ゟ゠-ヿ]", title or ""):
+        return "foreign_script"
+    if any(city in t_lower for city in CITY_BLACKLISTS.get(country or "", [])):
+        return "foreign_city"
+    if t_clean in GENERIC_SECTION_TITLES:
+        return "section_header"
+    title_words = [w for w in t_lower.split() if len(w) > 1]
+    if len(title_words) < 2 and t_lower not in JOB_NOUNS:
+        return "one_word_title"
+    if not is_structured_source(source) and not POSTING_TITLE_MARKERS.search(title or ""):
+        words = [w for w in t_lower.split() if len(w) > 2]
+        if len(words) < 5 and not any(noun in t_lower for noun in JOB_NOUNS):
+            return "not_a_posting_title"
+    return None
+
+
 # ---------------------------------------------------------------------------
 # City lookup used for location detection
 # ---------------------------------------------------------------------------
@@ -387,207 +425,25 @@ class JobFinderAgent:
 
         logger.info(f"Phase 1 — raw results: {len(ingested)}")
 
-        # URL deduplication
-        unique_results, seen_urls = [], set()
-        for r in ingested:
-            if r.url and r.url not in seen_urls:
-                unique_results.append(r)
-                seen_urls.add(r.url)
-
-        logger.info(f"Phase 1 — unique candidates after dedup: {len(unique_results)}")
-
-        # Quality-filter and persist
-        city_blacklist = CITY_BLACKLISTS.get(country, [])
-        new_count = 0
-        updated_count = 0
-
-        # One timestamp for the whole run, not per row. The retirement sweep
-        # compares last_seen_at against a run boundary, so every job seen in
-        # this run must carry the same value or the comparison is ambiguous.
+        # One timestamp for the whole run: the retirement sweep compares
+        # last_seen_at against this boundary.
         now = datetime.utcnow()
 
-        revived_count = 0
-
-        # Postings whose source handed us no body text. These get a detail
-        # fetch below — the step that used to be a separate manual
-        # "enrichment" button and therefore almost never ran.
-        needs_capture: List[int] = []
-
-        for candidate in unique_results:
-            job_url = candidate.url
-            source_db_id = getattr(candidate, "source_db_id", None) or fallback_source_id
-
-            # --- Title / company ---
-            # `company` is now carried as its own field on SearchResult.
-            # The "Title @ Company" packing is still accepted for any scraper
-            # that has not been migrated, but is no longer how the employer is
-            # communicated — splitting it recorded the *portal* as the employer.
-            job_title = clean_job_title(candidate.title)
-            company_name = (getattr(candidate, "company", None) or "").strip()
-
-            if not company_name and "@" in job_title:
-                head, _, tail = job_title.partition("@")
-                job_title, company_name = head.strip(), tail.strip()
-
-            if not company_name:
-                company_name = "Unknown"
-
-            t_lower = job_title.lower()
-            u_lower = job_url.lower()
-
-            # 1. Junk URL / title
-            if junk_reason(job_title, job_url):
-                continue
-
-            # 1b. Category Landing Page Filter (e.g. "Business Applications IT Manager Jobs" or category URLs)
-            t_clean = t_lower.strip()
-            if t_clean.endswith(" jobs") or " jobs in " in t_clean or "saved jobs" in t_clean or "all jobs" in t_clean:
-                continue
-            if "nigelfrank.com/microsoft-" in u_lower or "/mypage/saved-jobs" in u_lower or "germantechjobs.de/jobs/" in u_lower:
-                continue
-
-            # 1c. Scraped job CARD rather than a title.
-            #     Some boards render the whole card as one anchor, so the
-            #     "title" arrives as
-            #     "2 days ago Python AI Engineer American CyberSystems Concord,
-            #      CA, United States Expert $156k-166k".
-            #     Measured: 24 such rows from one source, all US jobs in a Swiss
-            #     registry. They also poison scoring, because a card contains
-            #     enough words to match almost any profile signal.
-            if len(job_title) > MAX_TITLE_CHARS:
-                continue
-            if RELATIVE_DATE_IN_TITLE.search(job_title):
-                continue
-
-            # 2. CJK characters → non-target market leak
-            if re.search(r"[一-鿿぀-ゟ゠-ヿ]", job_title):
-                continue
-
-            # 3. City blacklist — job clearly not in target country
-            if any(city in t_lower for city in city_blacklist):
-                continue
-
-            # 4. Generic section header (not an individual job)
-            if t_lower.strip() in GENERIC_SECTION_TITLES:
-                continue
-
-            # 5. Jobness heuristic — for SCRAPED links only, which may be menu
-            #    entries. A structured source delivers postings (see
-            #    is_structured_source); a posting marker is evidence in any
-            #    language. One-word titles stay refused either way.
-            title_words = [w for w in t_lower.split() if len(w) > 1]
-            if len(title_words) < 2 and t_lower not in JOB_NOUNS:
-                continue
-            if not is_structured_source(getattr(candidate, "source", None))                     and not POSTING_TITLE_MARKERS.search(job_title):
-                words = [w for w in t_lower.split() if len(w) > 2]
-                if len(words) < 5 and not any(noun in t_lower for noun in JOB_NOUNS):
-                    continue
-
-            # --- Extract metadata from job content (no profile needed) ---
-            # Prefer a real posting body over the listing teaser: attribute
-            # detection reads this text, and a snippet rarely says whether a
-            # role is hybrid or permanent, which is why 96% of stored jobs had
-            # no work_mode.
-            candidate_desc = getattr(candidate, "description", None)
-            detect_text = candidate_desc or candidate.snippet or ""
-            loc = self._detect_location(job_title, detect_text, country)
-            metadata = self._detect_job_metadata(job_title, detect_text)
-
-            # --- Upsert JobOpportunity (shared market record) ---
-            try:
-                existing = self.db.query(JobOpportunity).filter(
-                    JobOpportunity.application_url == job_url
-                ).first()
-
-                candidate_posted = getattr(candidate, "posted_at", None)
-
-                if not existing:
-                    new_job = JobOpportunity(
-                        user_id=None,
-                        source_id=source_db_id,
-                        title=job_title,
-                        company=company_name,
-                        location=loc,
-                        job_type=metadata["job_type"],
-                        work_mode=metadata["work_mode"],
-                        experience_level=metadata["experience_level"],
-                        application_url=job_url,
-                        # A real posting body when the source gave us one, else
-                        # None. The snippet is NOT stored as a description —
-                        # doing that is what made 93% of the catalogue
-                        # unscoreable. Postings left without one are picked up
-                        # by the detail-capture pass below.
-                        description=candidate_desc or None,
-                        posted_at=candidate_posted,
-                        date_confidence=DATE_EXACT if candidate_posted else DATE_ESTIMATED,
-                        is_live=True,
-                        is_verified=False,
-                        first_seen_at=now,
-                        last_seen_at=now,
-                    )
-                    self.db.add(new_job)
-                    self.db.flush()
-                    new_count += 1
-                    if not new_job.description:
-                        needs_capture.append(new_job.id)
-                else:
-                    # Enrich existing record with better data where available
-                    curr_loc = (existing.location or "").strip().lower()
-                    new_loc = loc.strip().lower()
-                    if curr_loc in ("", country.lower(), "unknown") and new_loc not in ("", country.lower(), "unknown"):
-                        existing.location = loc
-                    # Fill in attributes only where we now have evidence and
-                    # the stored record has none. Never overwrite a known
-                    # value with a guess, and never guess at all (the detector
-                    # returns None when the text says nothing).
-                    for field in ("job_type", "work_mode", "experience_level"):
-                        if metadata[field] and not getattr(existing, field):
-                            setattr(existing, field, metadata[field])
-
-                    # Still on its source in this run. This is the signal the
-                    # retirement sweep reads; a job that stops appearing here
-                    # is how we learn the employer took it down.
-                    existing.last_seen_at = now
-
-                    # Back on the board after we had closed it for absence —
-                    # the sweep's inference was wrong, so reverse it. Also
-                    # clears the strike counter for jobs that are simply still
-                    # listed.
-                    if revive_reappeared_job(existing):
-                        revived_count += 1
-
-                    # Only ever upgrade the description. The old rule compared
-                    # against the snippet and so could overwrite a captured
-                    # 8,000-character posting with a 40-character teaser.
-                    if candidate_desc and len(candidate_desc) > len(existing.description or ""):
-                        existing.description = candidate_desc
-
-                    # A real publication date from the source beats an estimate.
-                    if candidate_posted and (
-                        existing.posted_at is None
-                        or existing.date_confidence != DATE_EXACT
-                    ):
-                        existing.posted_at = candidate_posted
-                        existing.date_confidence = DATE_EXACT
-                    elif not existing.date_confidence:
-                        existing.date_confidence = (
-                            DATE_EXACT if existing.posted_at else DATE_ESTIMATED
-                        )
-
-                    if not (existing.description or "").strip():
-                        needs_capture.append(existing.id)
-
-                    updated_count += 1
-
-                self.db.commit()
-
-            except Exception as e:
-                self.db.rollback()
-                logger.error(f"Error saving job {job_url}: {e}")
+        # The one storage path — admit, upsert, refine (job_store). The hourly
+        # job-room lane, LinkedIn and manual adds use the same function.
+        from app.services.job_store import store_postings, incomplete_job_ids
+        stored = store_postings(self.db, ingested, country=country,
+                                default_source_id=fallback_source_id, now=now)
+        new_count, updated_count, revived_count = stored.new, stored.updated, stored.revived
+        unique_results = {r.url for r in ingested if r.url}
+        # Every live job without its full text gets one detail capture, whichever
+        # path stored it — a job that arrived as a teaser is not left as one.
+        needs_capture = list(dict.fromkeys(stored.needs_capture + incomplete_job_ids(self.db)))
 
         logger.info(
             f"Phase 1 discovery complete — new={new_count}, updated={updated_count}, "
-            f"revived={revived_count}, awaiting detail capture={len(needs_capture)}"
+            f"revived={revived_count}, refused={stored.refused}, "
+            f"awaiting detail capture={len(needs_capture)}"
         )
 
         capture_stats = {}
@@ -621,6 +477,13 @@ class JobFinderAgent:
             )
             sweep_stats["retired"] = sweep_stats["confirmation"].get("retired", 0)
 
+        # Retention (job_retention): aged-out and still-incomplete jobs retire;
+        # long-closed rows are deleted only when the operator enabled the purge.
+        from app.services import job_retention
+        if task:
+            task.progress(0, "Applying the retention policy…")
+        retention_stats = job_retention.enforce(self.db)
+
         return {
             "status": "completed",
             "country": country,
@@ -628,10 +491,13 @@ class JobFinderAgent:
             "raw_found": len(ingested),
             "unique_candidates": len(unique_results),
             "new_jobs": new_count,
+            "refused": stored.refused,
+            "refined": stored.refined,
             "updated_jobs": updated_count,
             "revived_jobs": revived_count,
             "capture": capture_stats,
             "retirement": sweep_stats,
+            "retention": retention_stats,
         }
 
     # -------------------------------------------------------------------------
@@ -728,50 +594,11 @@ class JobFinderAgent:
                 job.location = result.location[:255]
                 stats["locations_fixed"] += 1
 
-            # Re-derive the inferred attributes from the body we just fetched.
-            #
-            # Stage 1 could only read the listing teaser, and a teaser almost
-            # never says whether a role is hybrid or permanent — which is why
-            # `work_mode` was populated on 2.7% of 2,583 live jobs while 85% of
-            # them held a real posting body. We had already paid for the answer
-            # and never re-read it (§0.5).
-            #
-            # Fill-only, never overwrite: a value already set came from evidence
-            # too, and a body that happens not to repeat it is not evidence
-            # against it (§5 invariant 2 — unknown is not known-not-matching).
+            # Stage 1c through the one refinement step (job_store), now that
+            # the full text is here.
             if result.description:
-                meta = self._detect_job_metadata(job.title or "", result.description)
-                for field in ("job_type", "work_mode", "experience_level"):
-                    if getattr(job, field) is None and meta[field] is not None:
-                        setattr(job, field, meta[field])
-                        stats["attributes_filled"] += 1
-
-                if not (job.salary_range or "").strip():
-                    salary = extract_salary(result.description)
-                    if salary:
-                        job.salary_range = salary[:100]
-                        stats["salaries_found"] += 1
-
-                # Stage 1c — what the body IMPLIES: seniority from a stated
-                # years-of-experience requirement, a workload from a Swiss
-                # Pensum, the city from an address line.
-                #
-                # No corpus statistics are passed here, so `decision_keywords`
-                # falls back to frequency alone. That is deliberate: document
-                # frequency is a property of the whole catalogue and cannot be
-                # computed from one posting mid-crawl. `scripts/refine_jobs.py`
-                # re-runs this pass with real corpus statistics, which is where
-                # the keyword list gets its quality.
-                refinement = refine(
-                    title=job.title or "",
-                    description=result.description,
-                    country=country,
-                    salary_range=job.salary_range,
-                    existing_level=job.experience_level,
-                )
-                filled = apply_refinement(job, refinement)
-                if filled:
-                    job.refined_at = datetime.utcnow()
+                from app.services.job_store import refine_stored
+                if refine_stored(job, country):
                     stats["refined"] += 1
 
             job.enriched_at = datetime.utcnow()
@@ -823,13 +650,13 @@ class JobFinderAgent:
         # them by construction. Staleness is not alignment's job — Stage 1
         # records when a posting was published and Stage 2 retires the ones that
         # left their source, so `is_live` is the correct and sufficient bound.
-        jobs = (
-            self.db.query(JobOpportunity)
-            .filter(JobOpportunity.is_live == True)
-            .all()
-        )
-
-        logger.info(f"Phase 2 — scoring {len(jobs)} jobs for user {user_id}")
+        #
+        # A job is matched only once it has its full posting text: the text is
+        # the evidence the profile is matched against, and a stored teaser is
+        # either a fragment or not a posting (job_store.has_full_description).
+        # Such jobs wait for detail capture; any match they held is withdrawn,
+        # so nothing scored on a fragment stays in My Matches.
+        jobs = self._matchable_jobs(user_id)
 
         # Governance is profile-level, not job-level — load it once rather
         # than re-deriving it inside the scorer for every one of N jobs.
@@ -992,6 +819,37 @@ class JobFinderAgent:
         )
         return verified
 
+    def _matchable_jobs(self, user_id: int, source_country: Optional[str] = None) -> List[JobOpportunity]:
+        """The jobs a profile is matched against — the one selection both entry
+        points (Refresh's align and the Target Scoring button) use.
+
+        Live, with full posting text. A live job without full text is held back
+        and any match it holds is withdrawn. Measured 2026-12-02: Target Scoring
+        kept its own query without this gate and re-created matches on 662 jobs
+        that had no text, while Refresh withdrew them — two buttons, two answers.
+        """
+        from app.config import MIN_DESCRIPTION_CHARS
+        complete = func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS
+        query = self.db.query(JobOpportunity).filter(JobOpportunity.is_live == True, complete)
+        if source_country:
+            query = (query.join(JobSource, JobOpportunity.source_id == JobSource.id)
+                     .filter(JobSource.country == source_country))
+        jobs = query.all()
+        incomplete_ids = [r[0] for r in self.db.query(JobOpportunity.id).filter(
+            JobOpportunity.is_live == True,
+            or_(JobOpportunity.description.is_(None), ~complete)).all()]
+        withdrawn = 0
+        for i in range(0, len(incomplete_ids), 500):
+            withdrawn += (self.db.query(JobMatch)
+                          .filter(JobMatch.user_id == user_id,
+                                  JobMatch.job_opportunity_id.in_(incomplete_ids[i:i + 500]))
+                          .delete(synchronize_session=False))
+        if withdrawn:
+            self.db.commit()
+        logger.info(f"Matching {len(jobs)} jobs for user {user_id} "
+                    f"({len(incomplete_ids)} held back without full text, {withdrawn} matches withdrawn)")
+        return jobs
+
     # =========================================================================
     # Target scoring (standalone — called from "Target Scoring" button)
     # =========================================================================
@@ -1010,14 +868,7 @@ class JobFinderAgent:
         # align_jobs_to_user(). "Target Scoring" and "Refresh Jobs" must agree
         # about which jobs exist, or the two buttons produce different answers
         # from the same data.
-        query = self.db.query(JobOpportunity).filter(JobOpportunity.is_live == True)
-        if source_country:
-            query = (
-                query
-                .join(JobSource, JobOpportunity.source_id == JobSource.id)
-                .filter(JobSource.country == source_country)
-            )
-        jobs = query.all()
+        jobs = self._matchable_jobs(user_id, source_country)
 
         gov = self._get_governance(user_id)
         existing_by_job = {
@@ -1434,7 +1285,11 @@ class JobFinderAgent:
         Falls back to the raw description, because cleaning needs corpus
         statistics and so cannot run on a posting captured moments ago.
         """
-        return getattr(job, "description_clean", None) or job.description or ""
+        from app.services.job_refinement import role_text
+        # The role only: employer text ("Über uns", "Wir bieten", contact,
+        # how to apply) is not a requirement of the job (D8, job_refinement).
+        return role_text(getattr(job, "description_clean", None) or job.description or "",
+                         getattr(job, "title", "") or "")
 
     @staticmethod
     def _kw_hit(text: str, keywords: List[str]) -> bool:

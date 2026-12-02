@@ -23,6 +23,10 @@ from agents.job_search_agent.job_finder_agent import JobFinderAgent
 # Country resolution
 # ═══════════════════════════════════════════════════════════════════════════
 
+
+#: A matchable posting carries its full text (MIN_DESCRIPTION_CHARS).
+FULL_BODY = "Posting body for the alignment tests. " * 12
+
 class TestCountryResolution:
     """
     `_derive_country` used to fall back to the last comma-separated segment of
@@ -284,6 +288,8 @@ class TestSearchFilters:
                 location="Zurich",
                 application_url=f"https://example.com/{title.replace(' ', '-')}",
                 job_type=jt, work_mode=wm, experience_level=el,
+                # Full posting text: a job without it is held back from search.
+                description="Posting body for the filter tests. " * 12,
                 is_live=True,
                 first_seen_at=datetime.utcnow(),
             )
@@ -424,6 +430,7 @@ class TestAlignmentScoresEveryLiveJob:
 
         opp = JobOpportunity(
             source_id=job_source.id, title="Head of IT", company="X",
+            description=FULL_BODY,
             application_url="https://example.com/a", is_live=True,
             first_seen_at=datetime.utcnow(),
         )
@@ -449,6 +456,7 @@ class TestAlignmentScoresEveryLiveJob:
 
         old_but_open = JobOpportunity(
             source_id=job_source.id, title="Head of IT", company="X",
+            description=FULL_BODY,
             application_url="https://example.com/stale", is_live=True,
             first_seen_at=datetime.utcnow() - timedelta(days=100),
         )
@@ -657,6 +665,7 @@ class TestScoreIsNotAnEligibilityGate:
         # "Creative Director" is positively excluded as an unrelated domain.
         ineligible = JobOpportunity(
             source_id=job_source.id, title="Creative Director", company="AdCo",
+            description=FULL_BODY,
             application_url="https://example.com/creative", is_live=True,
             first_seen_at=datetime.utcnow(),
         )
@@ -689,6 +698,7 @@ class TestScoreIsNotAnEligibilityGate:
         for i in range(3):
             db.add(JobOpportunity(
                 source_id=job_source.id, title=f"Head of IT {i}", company="X",
+                description=FULL_BODY,
                 application_url=f"https://example.com/z{i}", is_live=True,
                 first_seen_at=datetime.utcnow(),
             ))

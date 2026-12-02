@@ -349,14 +349,14 @@ class MarketIntelligenceService:
         body_keywords: Optional[str] = None,
     ) -> Dict[str, Any]:
         """
-        Scan all live JobOpportunities in SQLite and return the matching cohort
+        Scan the market corpus (open + recently closed jobs) and return the matching cohort
         along with deterministic competency prevalence and profile gap stats.
         """
-        live_jobs = (
-            self.db.query(JobOpportunity)
-            .filter(JobOpportunity.is_live == True)
-            .all()
-        )
+        # The market corpus (job_retention): open jobs and jobs closed within
+        # MARKET_CORPUS_DAYS. A closed job's requirements are still market
+        # evidence; reading only open ones shrank this view whenever a job closed.
+        from app.services.job_retention import market_corpus
+        live_jobs = market_corpus(self.db).all()
         matches_by_opp = {
             m.job_opportunity_id: m.alignment_score
             for m in self.db.query(JobMatch).filter(JobMatch.user_id == user_id).all()

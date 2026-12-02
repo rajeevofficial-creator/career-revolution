@@ -128,6 +128,9 @@ class JobRoomAd:
     phone: Optional[str] = None
     post_address: Optional[str] = None
     company: Optional[str] = None
+    description: Optional[str] = None     # the full posting text (longest language)
+    posted_at: Optional["datetime"] = None
+    city: Optional[str] = None
     error: Optional[str] = None           # set when the API could not answer
     raw_channel: dict = field(default_factory=dict)
 
@@ -180,7 +183,18 @@ def parse_ad(ad_id: str, payload: dict) -> JobRoomAd:
     # Some ads put the destination only in `externalUrl` (26 of 200 sampled).
     apply_url = normalise_url(ch.get("formUrl")) or normalise_url(content.get("externalUrl"))
     company = (content.get("company") or {}).get("name")
+    # The per-ad payload carries the full text. Rows captured from job-room's
+    # old keyword search held only its highlighted extracts (~200 characters);
+    # this is where they get their real body (§0.5: capture at the source).
+    from app.services.ingestion_service import _clean_api_description, _parse_api_date
+    texts = [_clean_api_description(d.get("description")) for d in (content.get("jobDescriptions") or [])
+             if isinstance(d, dict)]
+    texts = [t for t in texts if t]
+    pub = (payload or {}).get("publication") or {}
     return JobRoomAd(
+        description=max(texts, key=len) if texts else None,
+        posted_at=_parse_api_date(pub.get("startDate") or (payload or {}).get("createdTime")),
+        city=((content.get("location") or {}).get("city") or None),
         ad_id=ad_id,
         status=(payload or {}).get("status"),
         apply_url=apply_url,

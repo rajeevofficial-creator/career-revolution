@@ -133,6 +133,35 @@ ALIGNMENT_SCORE_FLOOR = int(
     os.getenv("ALIGNMENT_SCORE_FLOOR", os.getenv("MATCH_SCORE_FLOOR", "50"))
 )
 
+# ── What counts as a job, and how long we keep it ────────────────────────────
+#
+# A posting without its full text cannot be matched to a profile, and a real
+# employer publishes one: a stored job with only a teaser is either a fragment
+# (job-room's old highlighted search returned 200-character extracts) or not a
+# posting at all. Below this many characters a job is held back — captured once,
+# never matched or shown — and retired if capture cannot complete it.
+MIN_DESCRIPTION_CHARS = int(os.getenv("MIN_DESCRIPTION_CHARS", "300"))
+
+#: Days a job may stay without a full description after its capture was tried.
+INCOMPLETE_GRACE_DAYS = int(os.getenv("INCOMPLETE_GRACE_DAYS", "3"))
+
+#: Age never closes a job — only evidence from its source does. Age ranks: in
+#: My Matches a job published (or first seen) within this many days is listed
+#: before older open jobs, which stay visible further down.
+FRESH_JOB_DAYS = int(os.getenv("FRESH_JOB_DAYS", "30"))
+
+#: Market intelligence, the ontology sync and the profile audit read every job
+#: open now or closed within this window: a closed job's requirements are still
+#: evidence of what the market asks for. Closing a job must not shrink them.
+MARKET_CORPUS_DAYS = int(os.getenv("MARKET_CORPUS_DAYS", "365"))
+
+#: A closed job is kept this long after closing (the market corpus window), then
+#: deleted when the purge is enabled. A job the user applied to is never deleted.
+CLOSED_JOB_RETENTION_DAYS = int(os.getenv("CLOSED_JOB_RETENTION_DAYS", str(MARKET_CORPUS_DAYS)))
+
+#: Deleting is permanent, so the purge runs only when switched on.
+JOB_PURGE_ENABLED = os.getenv("JOB_PURGE_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+
 #: Deprecated alias, kept so an old import fails loudly at the name rather than
 #: silently reading a different value. Remove once nothing references it.
 MATCH_SCORE_FLOOR = ALIGNMENT_SCORE_FLOOR

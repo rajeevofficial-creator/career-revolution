@@ -1434,6 +1434,103 @@ Rules (`job_finder_agent`):
   (m/w/d), (h/f), (all), a workload %, Mitarbeiter:in / Koch*in / Analytiker/-in,
   EFZ, HF, CFC.
 
+### One storage path, whatever the source or the schedule
+
+`app/services/job_store.store_postings()` is the only code that creates a
+`JobOpportunity` (a test fails on any other `JobOpportunity(` in product code).
+The full crawl, the hourly job-room lane, LinkedIn's catalogue copy and a job the
+user adds by hand all call it. Frequency is a scheduling choice; admission,
+storage and refinement are not. Measured 2026-12-02 before it existed: the
+job-room lane had its own insert loop (no storage gate, no refinement, no detail
+capture, "the first active job-room row" — which split job-room's jobs across
+rows 82 and 399), LinkedIn kept a third, and **10,900 of 20,952 live jobs had
+never been refined**, because refinement ran only after a detail fetch.
+
+- **The gate** is `job_finder_agent.refusal_reason()` — every rule names its
+  evidence (invariant 23). `admit_all` skips it only for a job the user added.
+- **Refinement** is `job_store.refine_stored()`, run whenever a job gains its
+  full text — at storage, or after detail capture. One step, not two.
+- **Detail capture** reaches every live job without full text whose capture was
+  never tried (`incomplete_job_ids`), whichever path stored it.
+- job-room ads are captured from the per-ad API (`job_room.parse_ad` keeps the
+  longest description, the publication date and the status) — its page is an SPA
+  shell. 4,200 job-room rows held 200-character extracts of an old keyword search.
+
+### A job without its full text is not shown or matched
+
+`MIN_DESCRIPTION_CHARS` (300). The text is the evidence the profile is matched
+against; a stored teaser is a fragment or not a posting. Such a job is captured
+once; until it has its text it is excluded from alignment (any match it held is
+withdrawn) and from both search views, and `/jobs/search` reports the count as
+`awaiting_full_text`. If capture cannot complete it within
+`INCOMPLETE_GRACE_DAYS` (3) it is retired `no_description`.
+
+Both matching entry points — Refresh's align and the Target Scoring button —
+select jobs through one method, `JobFinderAgent._matchable_jobs()`. Target
+Scoring kept its own query without the gate and re-created 662 matches on jobs
+without text that Refresh had withdrawn.
+
+Required for a job: title, employer, full text, live. **Good to have** — city,
+workload, contract type, work mode, salary, date: refined when the text states
+them, filterable NULL-tolerantly, never required (invariant 2).
+
+### Open, fresh, and market evidence are three different questions
+
+`app/services/job_retention.py`. Conflating them broke two features:
+
+| Question | Decided by | Effect |
+|---|---|---|
+| Is the job open? | evidence from its source only (listing, page, API status) | **age never closes a job** |
+| Worth applying to now? | age, `FRESH_JOB_DAYS` (30) | My Matches lists fresh jobs first, then by fit; older open jobs stay listed below |
+| Market evidence? | open, or closed within `MARKET_CORPUS_DAYS` (365) for a real reason | `job_retention.market_corpus()` — read by market intelligence, the ontology sync and the LinkedIn profile audit |
+
+Measured 2026-12-02: a 60-day age-out closed 1,175 jobs, **638 of which their
+source had listed in the last three days**, and every one left market
+intelligence, which read only `is_live`. They were reopened. Never close a job
+for age, and never point a market feature at `is_live == True` — use
+`market_corpus()`. Rows closed as "never a job" (`not_a_posting*`,
+`foreign_aggregator_leak`, `no_description`) are not market evidence.
+
+How long rows are kept, run at the end of every capture (`enforce()`):
+
+| Rule | Effect | Setting |
+|---|---|---|
+| no full text 3 days after capture was tried | retired `no_description` | `INCOMPLETE_GRACE_DAYS` |
+| closed > 365 days | **deleted**, with its matches | `CLOSED_JOB_RETENTION_DAYS`, only if `JOB_PURGE_ENABLED` (off) |
+| any job with an application | never retired or deleted here | — |
+
+### Role text and employer text are separated (D8)
+
+`job_refinement.section_spans()` / `segment_job_sections()` / `role_text()`.
+Zones: **role** — `mission`, `core`, `nice_to_have` (scored); **employer** —
+`company` ("About us", "Über uns", "Qui sommes-nous" …) and `offer` (benefits,
+contact, how to apply) — never scored. `JobFinderAgent._scoring_text()` returns
+`role_text()`, so eligibility and alignment read the role only.
+
+- **Headings are data** (`SECTION_HEADINGS`, EN/DE/FR/IT). Captured text is
+  flattened, so a heading is recognised by its surroundings — after a sentence
+  end, bullet or markdown; before a colon, bullet or capitalised word — and its
+  first letter must be upper case (the same words mid-sentence are not a
+  heading). Detection rose from 8% to 44% of postings.
+- **Untitled text is classified by sentence**: employer sentences ("X ist ein
+  Agrarunternehmen", "we offer", "5 Wochen Ferien") leave; a sentence about the
+  role ("you will", "Sie verfügen über", "erforderlich") or naming the job's own
+  title stays.
+- **Three guards, each from an observed defect:** an employer section ends at
+  the first role sentence (IKEA's "Company description" swallowed 5,144 of 5,146
+  characters); employer text never takes more than half a posting (past that the
+  headings are misread, so only sentence-level employer text goes); escaped
+  markdown (`\*\*Why join us?\*\*`) is normalised by same-length substitution
+  so offsets stay exact.
+- **Measured over 20,203 jobs before shipping:** 6.1% of characters are employer
+  text; 19,247 scores unchanged, 901 lower (their points came from benefits,
+  company self-description, e.g. "training on Microsoft and Fortinet", or an
+  address in the contact block), 55 higher, no eligibility changes; 68 jobs left
+  My Matches, 5 entered.
+- **Location is not re-added from the job's fields** (PENDING D9): for a
+  country-level target every job in a per-country catalogue qualifies, and doing
+  so lifted 14,273 scores and put 934 unrelated roles into My Matches.
+
 ### Capture is not enrichment
 
 Stage 1 records **what is published**, which includes the body text, the real
@@ -1798,6 +1895,19 @@ set rather than an error — the failure mode is always a blank screen.
     scraper heuristic. A storage filter that discards silently is the §0.2
     cardinal failure. See §5 "Storage refuses page furniture".
 
+24. **One storage path.** Only `job_store.store_postings()` creates a job; every
+    source and schedule goes through its gate, its refinement and detail capture.
+    A second insert loop is how a lane skipped every rule. See §5.
+
+25. **No full text, no match.** A job below `MIN_DESCRIPTION_CHARS` is captured,
+    held back from matching and display, then retired if it cannot be completed.
+    Age never closes a job; long-closed rows leave by `job_retention`, and
+    market features read `market_corpus()`, never only open jobs.
+
+26. **Score the role, not the employer.** Scoring reads `role_text()`; company
+    and offer text are separated by multilingual headings and sentence evidence
+    (D8). Never score a posting's "About us" or benefits as requirements.
+
 ### Known gaps (not yet fixed)
 
 > Recorded deliberately per §0.3 — accepted decisions, not oversights.
@@ -1859,9 +1969,19 @@ set rather than an error — the failure mode is always a blank screen.
   rows, so the label could never be corrected: 56 inactive rows still said
   `qualified`. `database.retire_inactive_label()` (ORM listener) hands any
   deactivated row back to `new`; only yield promotes it after re-activation.
-- **"Manual Applications" is a bucket, not a source.** It was created active with
-  a placeholder linkedin.com/jobs URL, so every capture crawled LinkedIn under
-  that name. It is now created inactive, with the owner's country.
+- **New sources are found only on demand.** Source discovery
+  (`POST /jobs/sources/run`, the Job Sourcing Agent) is a manual admin button;
+  neither the weekly run nor the validation sweep scouts for new sources, and the
+  last source was added on 2026-11-13. Proposed: rank employers that appear in
+  consolidator postings (job-room, jobs.ch) by posting count, resolve each one's
+  career site through the apply-target resolver, and propose — never add — the
+  ones with no employer source.
+- **Two LinkedIn crawl rows** (2 and 624) read LinkedIn, and job-room is still
+  read through two rows (82, 399); switching one off leaves its jobs unswept.
+  Fix: re-credit its jobs to the primary row first.
+- **"LinkedIn Personal Feed" and "Manual Applications" are buckets, not sources.**
+  Both were active with a linkedin.com/jobs URL and crawled every run; both are
+  now created inactive with the owner's country.
 - **The keyword pass still lets some page furniture through** on generic sites
   (GKB culture pages, "More about …" links): ~40 rows a run, kept because removing
   the keyword pass would lose real postings on sites the structural selector
@@ -1969,6 +2089,8 @@ The table lists the main suites:
 | `test_letter_language.py` | 8 | Letter salutation, labels and date in the letter's language; DSGVO grounded by GDPR, revDSG not; orchestrator run state outside run() |
 | `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
 | `test_portal_capture.py` | 7 | jobs.ch paged until caught up; lookalike boards not routed to the jobs.ch API; a slow paged capture keeps what it read |
+| `test_job_store.py` | 17 | One creation site; refinement at storage; teasers queued for capture; the gate for every caller; never a teaser over a body; fast lane and LinkedIn use the store; no full text → not matched or shown; job-room text from the API; age never closes a job; market corpus keeps recently closed real jobs; fresh first in My Matches; incomplete retirement; purge off by default and never an applied job |
+| `test_job_sections.py` | 10 | D8: company/offer text out of role text in DE/EN/FR; flattened headings; lower-case words are not headings; employer section ends at a role sentence; half-cap; title sentence kept; escaped markdown; scoring reads role text |
 | `test_career_sites.py` | 26 | Country not city; foreign named country excludes; Workday empty-board fallback; SF feed market filter; bad SmartRecruiters URL is not a zero; locale dedupe; local-site rule; category pages; recruiter never the employer; scraper still runs on nothing |
 
 `tests/test_e2e_pipeline.py` reports **2 errors under pytest and always has** —

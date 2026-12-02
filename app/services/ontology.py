@@ -1318,9 +1318,9 @@ class OntologyService:
         technical/governance keywords from `decision_keywords` to keep the ontology fresh
         between official ESCO/Lightcast releases.
         """
+        from app.services.job_retention import market_corpus
         live_jobs = (
-            db.query(JobOpportunity)
-            .filter(JobOpportunity.is_live == True)
+            market_corpus(db)
             .order_by(JobOpportunity.id.desc())
             .limit(500)
             .all()

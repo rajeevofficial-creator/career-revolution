@@ -82,4 +82,26 @@ def test_the_suite_cannot_send_real_alerts():
 
 def test_no_personal_phone_default():
     import pathlib
-    assert "+41799288670" not in pathlib.Path("app/services/whatsapp_notifier.py").read_text(encoding="utf-8")
+    import re
+    src = pathlib.Path("app/services/whatsapp_notifier.py").read_text(encoding="utf-8")
+    src = src.replace("whatsapp:+14155238886", "")  # Twilio's public sandbox sender
+    assert not re.search(r"\+\d{9,}", src)
+
+
+def test_probe_first_test_of_a_run_has_no_real_token():
+    """Run alone by the test below; also valid in any position."""
+    import os
+    assert not os.environ.get("TELEGRAM_BOT_TOKEN")
+
+
+def test_the_first_test_of_a_run_is_sealed():
+    """The first import of app.main reloaded .env over the blanked token, so the
+    first test of every pytest run could page the owner. Only a fresh process
+    shows it: later tests import an already-loaded module."""
+    import os
+    import subprocess
+    import sys
+    r = subprocess.run([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+                        "tests/test_notification_dedupe.py::test_probe_first_test_of_a_run_has_no_real_token"],
+                       capture_output=True, text=True, env=dict(os.environ), timeout=180)
+    assert r.returncode == 0, r.stdout[-600:]

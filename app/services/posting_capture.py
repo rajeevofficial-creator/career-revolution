@@ -149,6 +149,23 @@ class PostingCaptureService:
             out.tier = shape.tier
             return out
 
+        # A job-room ad's page is an SPA shell; its public API holds the full
+        # text, the publication date and the ad's status in one response.
+        from app.services import job_room
+        if job_room.ad_id_from_url(url):
+            ad = job_room.fetch_ad(url)
+            if ad is not None:
+                verdict = self._liveness.verdict_from_job_room_ad(ad)
+                out.accepting, out.accepting_reason, out.tier = verdict.status, verdict.reason, verdict.tier
+                out.fetched = ad.error is None
+                out.http_status = verdict.http_status
+                out.description = ad.description
+                out.company = ad.company
+                out.location = ad.city
+                out.posted_at = ad.posted_at
+                out.content_source = "api" if ad.description else "none"
+                return out
+
         try:
             resp = requests.get(
                 url, headers=browser_headers(),

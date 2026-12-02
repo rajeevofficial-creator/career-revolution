@@ -1557,25 +1557,32 @@ class LinkedInBrowserService:
         so Market Intelligence, 3-Tier Ontology Discovery, and Job Finder see them.
         """
         from app.models.database import JobOpportunity, JobSource
-        from app.services.job_refinement import refine as refine_job_posting
 
         # Ensure a canonical JobSource exists for LinkedIn Personal Feed
         li_source = db.query(JobSource).filter(JobSource.name == "LinkedIn Personal Feed").first()
         if not li_source:
+            # A bucket fed by the signed-in LinkedIn session, not a crawlable
+            # source: created inactive so the crawl never fetches its URL (it
+            # was active and crawled linkedin.com/jobs on every run). Country
+            # from the owner's profile, never a literal (§0.1).
+            from app.models.database import UserProfile
+            from app.services.country_resolver import resolve_country
+            owner = db.query(UserProfile).filter(UserProfile.user_id == user_id).first()
             li_source = JobSource(
                 name="LinkedIn Personal Feed",
                 url="https://www.linkedin.com/jobs/",
                 source_type="job_board",
-                country="Switzerland",
-                is_active=True,
-                maturity_level="validated",
+                country=resolve_country(owner),
+                is_active=False,
             )
             db.add(li_source)
             db.flush()
 
+        from app.services.discovery_engine import SearchResult
         new_count = 0
         retired_during_save = 0
         now = datetime.utcnow()
+        catalogue_batch = []
         for idx, j in enumerate(jobs):
             jid = j.get("linkedin_job_id")
             title = j.get("title")
@@ -1658,43 +1665,22 @@ class LinkedInBrowserService:
                 ))
                 new_count += 1
 
-            # Sync into main JobOpportunity catalogue so Market Intelligence & 3-Tier Ontology see LinkedIn jobs
-            opp = db.query(JobOpportunity).filter(JobOpportunity.application_url == job_url).first()
-            if not opp:
-                opp = JobOpportunity(
-                    source_id=li_source.id,
-                    title=title,
-                    company=company,
-                    location=location,
-                    description=desc_snippet,
-                    application_url=job_url,
-                    is_live=True,
-                    liveness_checked_at=now,
-                )
-                if desc_snippet and len(desc_snippet) >= 150:
-                    try:
-                        ref = refine_job_posting(title, desc_snippet, location)
-                        opp.job_type = ref.job_type
-                        opp.work_mode = ref.work_mode
-                        opp.experience_level = ref.experience_level
-                        opp.city = ref.city
-                        if ref.keywords:
-                            opp.decision_keywords = json.dumps(ref.keywords)
-                    except Exception:
-                        pass
-                db.add(opp)
-            else:
-                opp.is_live = True
-                opp.liveness_checked_at = now
-                if desc_snippet and (not opp.description or len(opp.description) < 150):
-                    opp.description = desc_snippet
-                # The catalogue copy gets the employer once it is known too.
-                if company and (not opp.company or opp.company.strip().lower() == "unknown"):
-                    opp.company = company
+            # Into the main catalogue through the one storage path (job_store):
+            # the same gate, refinement and detail capture as every source.
+            catalogue_batch.append(SearchResult(
+                title=title, url=job_url, snippet=desc_snippet or "",
+                source="linkedin_session", location=location or None,
+                source_db_id=li_source.id, company=company or None,
+                description=desc_snippet if desc_snippet and len(desc_snippet) >= 120 else None,
+            ))
 
         if retired_during_save:
             logger.info(f"[LinkedIn] Filtered out {retired_during_save} closed/expired postings during _save_jobs")
         db.commit()
+        if catalogue_batch:
+            from app.services.job_store import store_postings
+            store_postings(db, catalogue_batch, country=li_source.country,
+                           default_source_id=li_source.id, now=now)
         return new_count
 
     def align_jobs(self, db: Session, user_id: int) -> Dict[str, int]:

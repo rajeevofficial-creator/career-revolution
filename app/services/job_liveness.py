@@ -392,6 +392,13 @@ class JobLivenessService:
         ad = job_room.fetch_ad(url)
         if ad is None:
             return None
+        return JobLivenessService.verdict_from_job_room_ad(ad)
+
+    @staticmethod
+    def verdict_from_job_room_ad(ad) -> LivenessVerdict:
+        """The closure rule for a job-room ad already fetched. Capture calls this
+        with the same response it reads the description from — one fetch, one
+        rule (§0.5 rule 4)."""
         if ad.is_open is True:
             return LivenessVerdict(ALIVE, f"job-room status {ad.status}", "TAPI", 200)
         if ad.is_open is False:

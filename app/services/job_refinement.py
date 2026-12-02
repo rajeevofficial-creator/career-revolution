@@ -373,35 +373,110 @@ _EXECUTION_VERB_PATTERNS = re.compile(
     re.I,
 )
 
-#: Multilingual Section Header Detectors (match both newline-anchored and inline `Header:` forms)
-_MISSION_HEADERS = re.compile(
-    r"(?:^|\n|[.!?;]\s+)\s*(?:#{1,4}\s*|\*\*|__)?("
-    r"role\s+purpose|your\s+mission|the\s+mission|mission|about\s+the\s+role|"
-    r"position\s+summary|role\s+overview|purpose\s+of\s+the\s+role|"
-    r"ziel\s+der\s+stelle|ihre\s+mission|über\s+die\s+rolle|votre\s+mission"
-    r")\s*(?:[:\-–]|\*\*|__|\n)",
-    re.I,
-)
+#: Section headings, per zone, as data — extend a list, never the control flow.
+#:
+#: Zones: the role (mission, core, nice_to_have — scored) and the employer
+#: (company = "about us", offer = benefits, contact and how to apply — not
+#: scored). D8, 2026-12-02: with only the three role zones, "Über uns" and
+#: "Wir bieten" fell into whichever zone preceded them, and an intro at the top
+#: landed in *mission*, weighted 2.5×: the employer's self-description was being
+#: read as the job's requirements.
+SECTION_HEADINGS: Dict[str, List[str]] = {
+    "mission": ["role purpose", "your mission", "the mission", "about the role", "about the job",
+                "about the position", "position summary", "role overview", "purpose of the role",
+                "the role", "your role", "ziel der stelle", "ihre mission", "über die rolle", "die stelle",
+                "ihre rolle", "deine rolle", "votre mission", "le poste", "votre rôle", "il ruolo",
+                "job description", "stellenbeschreibung", "description du poste", "descrizione del lavoro",
+                "how you will contribute", "das erwartet dich", "das erwartet sie"],
+    "core": ["key responsibilities", "responsibilities", "your responsibilities", "your tasks", "tasks",
+             "what you'll do", "what you will do", "your job", "mandatory qualifications", "requirements",
+             "must-haves", "must have", "your profile", "qualifications", "what you bring", "who you are",
+             "your skills", "your experience", "ihre aufgaben", "deine aufgaben", "aufgaben", "hauptaufgaben",
+             "ihre hauptaufgaben", "deine hauptaufgaben", "ihr aufgabengebiet", "dein aufgabengebiet",
+             "anforderungen", "ihr profil", "dein profil", "das bringen sie mit", "das bringst du mit",
+             "was sie mitbringen", "was du mitbringst", "ihre kompetenzen", "vos responsabilités",
+             "vos missions", "vos tâches", "votre profil", "exigences", "profil recherché", "vos compétences",
+             "i tuoi compiti", "il tuo profilo", "requisiti", "mansioni", "about you", "your qualifications",
+             "what we're looking for", "what we are looking for", "was wir erwarten", "wir erwarten",
+             "das zeichnet sie aus", "das zeichnet dich aus", "ce que vous apportez"],
+    "nice_to_have": ["nice to have", "nice-to-have", "preferred qualifications", "desired experience",
+                     "desirable", "what counts as a plus", "bonus points", "wünschenswert", "von vorteil",
+                     "pluspunkte", "atout", "souhaité", "bonus skills", "nice-to-haves"],
+    "company": ["about us", "about the company", "who we are", "our company", "company description",
+                "company overview", "über uns", "wir über uns", "das sind wir", "wer wir sind",
+                "unser unternehmen", "das unternehmen", "unternehmensprofil", "qui sommes-nous",
+                "qui sommes nous", "à propos de nous", "l'entreprise", "notre entreprise", "chi siamo",
+                "l'azienda", "our culture", "unsere kultur", "culture and values", "our values"],
+    "offer": ["what we offer", "we offer", "our offer", "benefits", "your benefits", "why join us",
+              "why us", "why join", "what's in it for you", "wir bieten", "wir bieten ihnen", "wir bieten dir",
+              "was wir bieten", "das bieten wir", "das bieten wir dir", "das bieten wir ihnen",
+              "unser angebot", "ihre vorteile", "deine vorteile", "warum wir", "nous offrons",
+              "ce que nous offrons", "nous vous offrons", "avantages", "vos avantages", "offriamo",
+              "contact", "kontakt", "interested?", "interessiert?", "haben wir ihr interesse geweckt",
+              "haben wir dein interesse geweckt", "how to apply", "bewerbung", "apply now",
+              "jetzt bewerben", "intéressé", "intéressé(e)", "additional information", "zusätzliche informationen"],
+}
 
-_CORE_HEADERS = re.compile(
-    r"(?:^|\n|[.!?;]\s+)\s*(?:#{1,4}\s*|\*\*|__)?("
-    r"key\s+responsibilities|responsibilities|your\s+tasks|what\s+you(?:'ll|\s+will)\s+do|"
-    r"mandatory\s+qualifications|requirements|must-haves?|must\s+have|your\s+profile|"
-    r"qualifications|what\s+you\s+bring|who\s+you\s+are|"
-    r"ihre\s+aufgaben|deine\s+aufgaben|hauptaufgaben|anforderungen|ihr\s+profil|dein\s+profil|"
-    r"vos\s+responsabilités|votre\s+profil|exigences"
-    r")\s*(?:[:\-–]|\*\*|__|\n)",
-    re.I,
-)
+#: Zones that describe the role — the only text scoring reads.
+ROLE_ZONES = ("mission", "core", "nice_to_have")
+#: Zones that describe the employer.
+EMPLOYER_ZONES = ("company", "offer")
 
-_NICE_HEADERS = re.compile(
-    r"(?:^|\n|[.!?;]\s+)\s*(?:#{1,4}\s*|\*\*|__)?("
-    r"nice\s+to\s+have|nice-to-have|preferred\s+qualifications|desired\s+experience|"
-    r"desirable|what\s+counts\s+as\s+a\s+plus|bonus\s+points|ideally|"
-    r"wünschenswert|von\s+vorteil|pluspunkte|atout|souhaité"
-    r")\s*(?:[:\-–]|\*\*|__|\n)",
-    re.I,
-)
+
+def _heading_alternative(phrase: str) -> str:
+    """A heading starts with a capital letter in the text; the same words in the
+    middle of a sentence ("… our requirements engineer …") are not a heading."""
+    first, rest = phrase[0], phrase[1:]
+    body = re.escape(rest).replace(r"\ ", r"\s+")
+    if first.isalpha():
+        return f"(?:{re.escape(first.upper())}(?i:{body}))"
+    return f"(?i:{re.escape(phrase)})"
+
+
+# Captured text is flattened (no newlines), so a heading is recognised by what
+# surrounds it: the start, a line break, sentence punctuation, a bullet or
+# markdown before it; a colon, bullet, line break or a capitalised word after it.
+_HEADING_LEAD = (r"(?:(?<=^)|(?<=[\n.!?;:)•*])|(?<=[.!?;:)•*]\s)|(?<=\s{2}))"
+                 r"\s*(?:#{1,4}\s*|\*\*|__)?")
+_HEADING_TRAIL = r"(?=\s*(?:[:•*–\-]|\*\*|__|\n|$)|\s+[A-ZÄÖÜÀÂÉÈÊÎÔÛÇ0-9•*–\-])"
+
+SECTION_HEADING_RES: Dict[str, "re.Pattern"] = {
+    zone: re.compile(_HEADING_LEAD + "(" + "|".join(
+        _heading_alternative(p) for p in sorted(phrases, key=len, reverse=True)) + ")" + _HEADING_TRAIL)
+    for zone, phrases in SECTION_HEADINGS.items()
+}
+
+#: Untitled text (no heading above it) is assigned sentence by sentence: a
+#: sentence about the employer or the package is employer text unless it also
+#: speaks about the role ("Wir sind ein kleines Team und suchen …").
+_COMPANY_SENTENCE = re.compile(
+    r"\b(?:wir\s+sind\s+(?:ein|eine|der|die|das)|we\s+are\s+(?:a|an|the)\b|we['’]re\s+(?:a|an)\b|"
+    r"unser\s+unternehmen|das\s+unternehmen|gegründet|founded\s+in|seit\s+(?:über\s+)?\d{2,4}|"
+    r"since\s+\d{4}|mitarbeitende[n]?\s+(?:weltweit|an\s+\d+)|employees\s+(?:worldwide|in\s+\d+|across)|"
+    r"leading\s+(?:provider|company|manufacturer|supplier)|führende[rn]?\s+(?:anbieter|unternehmen|hersteller)|"
+    r"nous\s+sommes\s+(?:un|une|le|la)|fondée?\s+en|leader\s+(?:mondial|suisse|européen)|siamo\s+(?:un|una)|"
+    r"ist\s+(?:ein|eine)\s+(?:\w+\s+){0,3}?\w*(?:unternehmen|konzern|gruppe|firma|anbieter|hersteller|organisation|institution|spital|bank)\b|"
+    r"is\s+(?:a|an|one\s+of\s+the)\s+(?:\w+\s+){0,3}?(?:company|group|provider|manufacturer|firm|organisation|organization|employer|bank|leader)s?\b|"
+    r"est\s+(?:un|une|l['’]un)\s+(?:\w+\s+){0,3}?(?:entreprise|société|groupe|fournisseur|leader|employeur)s?\b)",
+    re.I)
+_OFFER_SENTENCE = re.compile(
+    r"\b(?:wir\s+bieten|we\s+offer|nous\s+(?:vous\s+)?offrons|offriamo|ferientage|wochen\s+ferien|"
+    r"ferienwochen|weeks?\s+of\s+(?:paid\s+)?(?:vacation|holiday)|vacation\s+days|jours\s+de\s+(?:vacances|congé)|"
+    r"attraktive\s+(?:anstellungsbedingungen|sozialleistungen|vergütung)|attractive\s+(?:salary|benefits|compensation)|"
+    r"fringe\s+benefits|weitere\s+auskünfte|further\s+information|bewerbungsunterlagen|application\s+documents|"
+    r"apply\s+online|jetzt\s+online\s+bewerben)",
+    re.I)
+_ROLE_SENTENCE = re.compile(
+    r"\b(?:suchen\s+wir|wir\s+suchen|we\s+are\s+(?:looking|seeking|hiring)|we['’]re\s+(?:looking|hiring)|"
+    r"recherchons|cerchiamo|in\s+dieser\s+(?:funktion|rolle|position)|in\s+this\s+role|you\s+will|"
+    r"sie\s+werden|du\s+wirst|your\s+role|ihre\s+aufgabe|deine\s+aufgabe|vous\s+serez|"
+    r"you\s+(?:have|bring|hold)|experience\s+(?:in|with|of)|degree\s+in|responsible\s+for|required|"
+    r"sie\s+(?:haben|verfügen|bringen)|du\s+(?:hast|verfügst|bringst)|erfahrung\s+(?:in|im|mit)|"
+    r"abgeschlossene\s+(?:ausbildung|lehre|berufslehre|studium)|verantwortlich\s+für|"
+    r"vous\s+(?:avez|disposez|êtes\s+titulaire)|expérience\s+(?:en|dans)|responsable\s+de|"
+    r"essential|mandatory|erforderlich|vorausgesetzt|zwingend|requis|indispensable)",
+    re.I)
+_SENTENCE_SPLIT = re.compile(r"(?<=[.!?])\s+|\s+(?=[•*]\s)")
 
 
 def compute_action_verb_altitude(title: str, body: str) -> Dict[str, Any]:
@@ -559,63 +634,130 @@ def calibrate_seniority_tier(
     }
 
 
+def section_spans(body: str, title: str = "") -> List[Tuple[int, int, str]]:
+    """(start, end, zone) spans covering `body`, in order.
+
+    Headed text takes its heading's zone. Untitled text — before the first
+    heading, or the whole posting when it has none — is split into sentences:
+    employer sentences go to `company` / `offer`, the rest is role text, marked
+    `untitled` for the caller to place. A sentence naming the job's own
+    `title` is never employer text (a page header often runs into the
+    company's first sentence with no full stop between them).
+    """
+    # Captured text often carries escaped markdown ("\*\*Why Join us?\*\*"),
+    # which hides bullets and headings. Same-length substitution, so every
+    # offset found in `work` is an offset in `body`.
+    text = (body or "").replace("\\*", " *").replace("\\-", " -")
+    title_l = " ".join((title or "").lower().split())
+    marks: List[Tuple[int, str]] = []
+    for zone, rx in SECTION_HEADING_RES.items():
+        marks.extend((m.start(1), zone) for m in rx.finditer(text))
+    marks.sort()
+    heads: List[Tuple[int, str]] = []
+    for pos, zone in marks:
+        if heads and pos - heads[-1][0] < 3:      # one heading matched by two zones
+            continue
+        heads.append((pos, zone))
+
+    spans: List[Tuple[int, int, str]] = []
+    untitled_end = heads[0][0] if heads else len(text)
+    pos = 0
+    for piece in _SENTENCE_SPLIT.split(text[:untitled_end]):
+        start = text.find(piece, pos)
+        if start < 0 or not piece.strip():
+            continue
+        end = start + len(piece)
+        if _ROLE_SENTENCE.search(piece) or (title_l and title_l in piece.lower()):
+            zone = "untitled"
+        elif _COMPANY_SENTENCE.search(piece):
+            zone = "company"
+        elif _OFFER_SENTENCE.search(piece):
+            zone = "offer"
+        else:
+            zone = "untitled"
+        spans.append((start, end, zone))
+        pos = end
+    for i, (start, zone) in enumerate(heads):
+        end = heads[i + 1][0] if i + 1 < len(heads) else len(text)
+        if zone not in EMPLOYER_ZONES:
+            spans.append((start, end, zone))
+            continue
+        # An employer section ends at the first sentence about the role: a
+        # heading list never covers every site, and an unrecognised "Job
+        # description" after "Company description" must not be swallowed.
+        cut = end
+        p = start
+        for piece in _SENTENCE_SPLIT.split(text[start:end]):
+            at = text.find(piece, p)
+            if at < 0:
+                continue
+            if at > start and _ROLE_SENTENCE.search(piece):
+                cut = at
+                break
+            p = at + len(piece)
+        spans.append((start, cut, zone))
+        if cut < end:
+            spans.append((cut, end, "untitled"))
+
+    # Degrade safely: employer text never takes more than half a posting. Past
+    # that, the headings are more likely misread than the posting mostly about
+    # the employer — keep only sentence-level employer text.
+    employer = sum(b - a for a, b, z in spans if z in EMPLOYER_ZONES)
+    if text and employer > 0.5 * len(text):
+        spans = [(a, b, z if (z not in EMPLOYER_ZONES or not any(a == h for h, _ in heads)) else "untitled")
+                 for a, b, z in spans]
+    return sorted(spans)
+
+
 def segment_job_sections(title: str, body: str) -> Dict[str, str]:
     """
-    Segment a job posting into 3 priority-weighted zones:
-      - mission (2.5x): Title + Role Purpose / Mission statement
-      - core (1.8x): Key Responsibilities & Mandatory Qualifications
-      - nice_to_have (0.7x): Nice-to-Have / Desired Experience / Plus
-    Uses multilingual header detection (EN/DE/FR) with positional fallback when
-    explicit headings are absent.
+    Segment a posting into zones (lower-cased text per zone):
+      - mission (2.5x): title + role purpose
+      - core (1.8x): responsibilities and mandatory qualifications
+      - nice_to_have (0.7x): desired experience
+      - company / offer (not scored): about the employer; benefits, contact,
+        how to apply
+    Multilingual headings (`SECTION_HEADINGS`) first; untitled employer
+    sentences are recognised by content; remaining untitled text is role text —
+    the intro when the posting has headings, otherwise split by position
+    (top 20% mission, middle 65% core, last 15% nice-to-have).
     """
     clean_body = (body or "").strip()
+    sections: Dict[str, List[str]] = {z: [] for z in ROLE_ZONES + EMPLOYER_ZONES}
+    sections["mission"].append(title or "")
     if not clean_body:
-        return {"mission": title or "", "core": "", "nice_to_have": ""}
+        return {k: "\n".join(v).lower() for k, v in sections.items()}
 
-    # Find earliest occurrences of section headers
-    m_mission = _MISSION_HEADERS.search(clean_body)
-    m_core = _CORE_HEADERS.search(clean_body)
-    m_nice = _NICE_HEADERS.search(clean_body)
+    spans = section_spans(clean_body, title)
+    untitled = " ".join(clean_body[a:b] for a, b, z in spans if z == "untitled").strip()
+    for a, b, z in spans:
+        if z in sections:
+            sections[z].append(clean_body[a:b])
 
-    boundaries: List[Tuple[int, str]] = []
-    if m_mission:
-        boundaries.append((m_mission.start(), "mission"))
-    if m_core:
-        boundaries.append((m_core.start(), "core"))
-    if m_nice:
-        boundaries.append((m_nice.start(), "nice_to_have"))
+    has_role_heading = any(z in ROLE_ZONES for _, _, z in spans)
+    if untitled:
+        if has_role_heading:
+            sections["mission"].append(untitled)   # the intro before the first role heading
+        else:
+            n = len(untitled)
+            p1 = max(150, int(n * 0.20))
+            p2 = max(p1 + 100, int(n * 0.85))
+            sections["mission"].append(untitled[:p1])
+            sections["core"].append(untitled[p1:p2])
+            sections["nice_to_have"].append(untitled[p2:])
 
-    boundaries.sort(key=lambda x: x[0])
+    return {k: "\n".join(v).lower() for k, v in sections.items()}
 
-    sections: Dict[str, List[str]] = {
-        "mission": [title or ""],
-        "core": [],
-        "nice_to_have": [],
-    }
 
-    if not boundaries:
-        # Positional fallback: top 20% = Role Purpose/Mission (2.5x),
-        # middle 65% = Core Responsibilities/Qualifications (1.8x),
-        # bottom 15% = Nice-to-Have / Footer (0.7x)
-        n = len(clean_body)
-        p1 = max(150, int(n * 0.20))
-        p2 = max(p1 + 100, int(n * 0.85))
-        sections["mission"].append(clean_body[:p1])
-        sections["core"].append(clean_body[p1:p2])
-        sections["nice_to_have"].append(clean_body[p2:])
-    else:
-        first_pos = boundaries[0][0]
-        if first_pos > 0:
-            # Intro paragraph before the first header acts as Role Purpose / Mission
-            sections["mission"].append(clean_body[:first_pos])
-        for idx, (start_pos, sec_type) in enumerate(boundaries):
-            end_pos = boundaries[idx + 1][0] if idx + 1 < len(boundaries) else len(clean_body)
-            sections[sec_type].append(clean_body[start_pos:end_pos])
-
-    return {
-        k: "\n".join(v).lower()
-        for k, v in sections.items()
-    }
+def role_text(body: str, title: str = "") -> str:
+    """The posting without its employer text (company, offer) — what scoring
+    and eligibility read. Original case; the whole body when nothing is
+    recognised as employer text."""
+    text = body or ""
+    keep = [text[a:b] for a, b, z in section_spans(text, title) if z not in EMPLOYER_ZONES]
+    keep = [k.replace("\\*", "*") for k in keep]
+    out = " ".join(p.strip() for p in keep if p.strip())
+    return out or text
 
 
 def score_capability_in_sections(
