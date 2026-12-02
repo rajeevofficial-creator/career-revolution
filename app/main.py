@@ -3302,6 +3302,7 @@ async def get_source_registry_health(
         sq.DIAG_HTTP_ERROR: "The site returned an error. Usually transient; retry next cycle.",
         sq.DIAG_NO_YIELD: "Reachable but produced no jobs. Either genuinely empty, or we cannot read its listings.",
         sq.DIAG_NEVER_CRAWLED: "Registered recently; not yet given a fair chance.",
+        sq.DIAG_DUPLICATE: "A second row for a site another row already reads; its postings are credited there. Deactivate it unless it lists something distinct.",
         sq.DIAG_OK: "Producing jobs.",
     }
     return health

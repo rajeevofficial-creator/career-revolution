@@ -183,3 +183,13 @@ JOBS_CH_MAX_PAGES = int(os.getenv("JOBS_CH_MAX_PAGES", "40"))
 # seconds and keeps what it read. The run's per-source timeout is this + 30,
 # because a cancelled capture loses everything it had collected.
 PAGED_SOURCE_BUDGET_S = int(os.getenv("PAGED_SOURCE_BUDGET_S", "150"))
+
+# Career-site capture (app/services/career_sites.py): an employer's own career
+# site read through its platform (Workday, SmartRecruiters, SuccessFactors) or
+# its sitemap + schema.org JobPosting. Bounded per source per run; a capture
+# stops on its own budget and keeps what it read (a cancelled one keeps nothing).
+CAREER_SITE_BUDGET_S = int(os.getenv("CAREER_SITE_BUDGET_S", "45"))
+CAREER_SITE_MAX_JOBS = int(os.getenv("CAREER_SITE_MAX_JOBS", "500"))
+CAREER_SITE_MAX_PAGE_FETCHES = int(os.getenv("CAREER_SITE_MAX_PAGE_FETCHES", "600"))
+# A remembered out-of-market / no-data page is re-examined after this long.
+CAREER_SITE_RECHECK_DAYS = int(os.getenv("CAREER_SITE_RECHECK_DAYS", "30"))

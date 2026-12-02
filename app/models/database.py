@@ -348,6 +348,23 @@ class VerificationToken(Base):
     # Relationships
     user = relationship("User")
 
+class CareerSiteUrl(Base):
+    """A job page a career-site capture has already examined.
+
+    Sitemap capture fetches each NEW job page once to read its JobPosting data.
+    A page outside the market (Roche lists ~500 jobs worldwide) or without
+    structured data is remembered here, so the next run does not fetch it again
+    (§0.5). In-market pages become JobOpportunity rows and are skipped by URL.
+    """
+    __tablename__ = "career_site_urls"
+
+    url = Column(String(1000), primary_key=True)
+    source_id = Column(Integer, index=True, nullable=True)
+    verdict = Column(String(30))          # out_of_market | no_data | in_market
+    country = Column(String(100), nullable=True)
+    checked_at = Column(DateTime, default=datetime.utcnow)
+
+
 class JobSource(Base):
     """Job sources (portals, company pages, boutique recruiters)."""
     __tablename__ = "job_sources"

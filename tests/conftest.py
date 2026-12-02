@@ -665,3 +665,15 @@ def _no_real_linkedin_offsite_browser(monkeypatch):
     import app.services.linkedin_browser as lb
     monkeypatch.setattr(lb, "resolve_offsite_apply_url_sync",
                         lambda uid, url, timeout_s=120: {"url": None, "method": None, "easy_apply": True, "note": "sealed"})
+
+
+@pytest.fixture(autouse=True)
+def _no_real_career_site_capture(monkeypatch, request):
+    """career_sites.capture_career_site fetches real employer sites (Workday,
+    SmartRecruiters, sitemaps). Sealed to an empty report, so ingestion tests
+    keep their generic-scraper behaviour; tests marked `real_career_sites`
+    exercise the function themselves with faked HTTP."""
+    if request.node.get_closest_marker("real_career_sites"):
+        return
+    import app.services.career_sites as cs
+    monkeypatch.setattr(cs, "capture_career_site", lambda *a, **k: cs.CaptureReport(stop_reason="sealed"))

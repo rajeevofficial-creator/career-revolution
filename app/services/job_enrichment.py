@@ -30,8 +30,7 @@ from bs4 import BeautifulSoup
 
 logger = logging.getLogger(__name__)
 
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+from app.services.http_identity import browser_headers
 
 MAX_DESCRIPTION_CHARS = 20000
 
@@ -59,7 +58,7 @@ class JobEnrichmentService:
 
     def fetch(self, url: str) -> EnrichedJob:
         try:
-            resp = requests.get(url, headers={"User-Agent": _UA},
+            resp = requests.get(url, headers=browser_headers(),
                                 timeout=self.timeout, allow_redirects=True)
         except requests.RequestException as e:
             logger.debug(f"Enrichment fetch failed for {url}: {e}")

@@ -1176,6 +1176,22 @@ shrink coverage.
 Registry health is surfaced at `GET /jobs/sources/health` with a remedy per
 diagnosis, and the banner raises `sources_degraded` below 50%.
 
+**A second row for one site is a duplicate, not a dead source.** Postings are
+deduplicated by URL, so every posting is credited to the first row that reads
+it. Audit 2026-12-02: 38 of 131 silent Swiss sources were such rows — job-room
+×4, the Federal Administration ×6, Geneva ×4, LHH ×3, Stadt Zürich, Clariant,
+Endress+Hauser … `source_qualification.site_key()` names the site (registered
+domain; on a shared platform host — Workday, SmartRecruiters, SuccessFactors —
+the tenant), and a silent row whose site another row reads productively is
+labelled `duplicate` naming that row, never probed and never deactivated (an
+admin call). Two productive rows on one domain (Michael Page Basel and IT) are
+both kept. Health reports `distinct_sites` and `qualified_pct_of_sites`.
+
+**One HTTP identity.** `app/services/http_identity.browser_headers()` is the only
+definition of how the app presents itself; ten modules each kept a User-Agent and
+sent no `Accept`. group.schindler.com answered 406 to that and 200 with `Accept`
+— 119 Swiss jobs behind a header nobody sent.
+
 #### URL rediscovery — propose, never rewrite
 
 38 of 231 sources returned HTTP 404 while their sites were alive: the path moved,
@@ -1323,6 +1339,100 @@ its detail API once per ad to find the employer link — thousands of calls at f
 volume — which `_resolve_target` already does at apply time through the same API
 (§0.14). Verified on 2026-12-02: every live job is aligned for the user (0
 unscored) and none is located outside Switzerland.
+
+### Employer career sites are read through their platform
+
+`app/services/career_sites.py`. Measured 2026-12-01: 75 of 106 active Swiss
+employer sources had produced no job in 35 days — Swisscom, Roche, Novartis,
+Julius Bär, Logitech, Lonza, Geberit — because their listings are rendered from a
+platform API that a link scraper never sees. One adapter per **platform** covers
+every employer on it, in every country:
+
+| Tier | Platform | How | Seen live |
+|---|---|---|---|
+| A | Workday | the public CXS JSON the site itself calls (`/wday/cxs/<tenant>/<site>/jobs`), filtered by the site's own country facet | Lonza 213, Roche, Julius Bär 65, Swisscom 52, Accelleron 26 |
+| B | SmartRecruiters | public postings API, `country=` | CERN 57 |
+| C | SuccessFactors | classic search page (`tr.data-row`, paged) + RSS feed (newest, full text, "(City, CC)" titles); **Career Site Builder** sites have no rows and are read from `POST /services/recruiting/v1/jobs` per locale (`capture_sf_csb`) | Coop 519, EY 116, Nestlé 97, Avolta 88, Schindler 119, ALSO, SIG |
+| D | anything else | sitemap + schema.org `JobPosting` (the data employers publish for Google for Jobs) | Phenom sites (Straumann), Novartis, Hilti, Galenica, BKW, City of Zurich 451 |
+
+The platform is found by host, then by the career page's own links (Swisscom's
+page links to Workday). Rules, each from a defect seen while building it:
+
+- **A country, never a city.** `country_resolver.country_from_name()` accepts a
+  value only if it *is* a country (name, alias, ISO-2, ISO-3). `normalize_country`
+  reads "Zurich" as Switzerland, so a city facet would have narrowed a capture to
+  one city; "Baden-Wurttemberg" read as Swiss Baden.
+- **A named foreign country excludes; only silence is unknown.** Without a
+  country facet (Roche, Temenos) each new posting's own country decides. Brazil
+  and "CN" are not supported countries, and the first version read them as
+  unknown and kept São Paulo and Johannesburg.
+- **Examine a page once.** Out-of-market and no-data pages are remembered in
+  `career_site_urls` for `CAREER_SITE_RECHECK_DAYS`; in-market ones are in the
+  catalogue. Roche (~1,200 jobs worldwide) converges in a few runs and then costs
+  only its new postings. Detail fetches run six at a time per source.
+- **One job, one URL.** Hilti's sitemap lists every job once per locale (10,231
+  URLs); `dedupe_locales` reads each once.
+- **A local site may be silent about place.** A site on the market's ccTLD that
+  has never shown a foreign job (stadt-zuerich.ch) publishes no structured data;
+  its pages count as in market (§5 invariant 2), the page text as the body. A
+  title that reads like a listing ("… jobs in …", "Jobs & Stellen") is never a
+  posting. Recruiter boards never use this fallback.
+- **Nothing found is not a verdict on the source.** If the career-site route
+  yields nothing, the link scraper still runs — a wrong registry URL (Syngenta's
+  pointed at someone else's SmartRecruiters board) must not stop a source that
+  the scraper served.
+- **Bounded and self-stopping:** `CAREER_SITE_BUDGET_S` (45 s, inside the 60 s
+  per-source limit), `CAREER_SITE_MAX_JOBS`, `CAREER_SITE_MAX_PAGE_FETCHES`; the
+  capture returns what it read when the budget ends.
+
+- **Detect on the address that answered.** group.schindler.com redirects to
+  job.schindler.com, where the platform lives.
+- **A builder location's last segment is its country.** "5047 SX, Tilburg,
+  Niederlande" names a country even though "Niederlande" is not in the alias
+  table — it excludes; only an empty location is unknown.
+
+**Everything else: the postings are the repeated link shape.** The generic
+scraper chose links by keyword ("job", "stellen", "detail") and kept "Update
+Language", "Forgot password?" and "Jobs teilen" while dropping Hays' postings,
+whose last path segment is "1". `app/services/listing_links.posting_links()`
+groups a page's links by URL shape and takes the largest group that carries a
+posting identifier (4+ digits, UUID, opaque token); bare title slugs count only
+under the listing page's own path. A short number (`?tag=626`, `?region=101`) is a
+filter, a constant word after the identifier (`/save_job`) is an action, a
+varying one (`/bern`, `/zug`) is data, and editorial sections (`EDITORIAL_SEGMENTS`,
+multilingual data) are never listings. A button label takes its card's heading; a
+card's title beats its longer description link. The keyword pass stays as a
+second opinion behind it, so no source that works today loses a job. Measured on
+page 1 of every active source: +425 real postings, −1.
+
+**Recruiter boards** (`source_type = boutique_recruiter`: Randstad, Goldwyn,
+Experis, Zühlke …) are read the same way. A posting whose employer is the
+recruiter itself stores no company (invariant 6, `is_same_org`); a named client
+is kept. The apply side already treats a recruiter's own page as the
+application target — recruiter hosts are not on `CONSOLIDATOR_HOSTS`.
+
+### Storage refuses page furniture, never postings
+
+Audit 2026-12-02: capture read jobs that storage then threw away, silently.
+Replaying one run's 9,359 unique candidates:
+
+| Filter | Defect | Discarded per run |
+|---|---|---|
+| junk words | one list matched as **substrings** of title *and* URL: "karriere" is in nearly every German career-site URL (all of KSBL, Interroll), "home" in every `/de/home/` URL (Federal Administration, Swiss Life), "abo" inside "Laborant/in" and "Collaborateur", "policy"/"dashboard" are real titles | 550 |
+| "jobness" | ≥ 5 words or an English noun list, applied to **every** result: "Pflegefachfrau HF 50 - 100% (m/w/d)" fails | 3,737 (1,433 from the jobs.ch API) |
+
+Rules (`job_finder_agent`):
+
+- **`junk_reason()` matches whole tokens.** `JUNK_TITLE_PHRASES` must occur as a
+  run of whole words in the title; a URL is junk only when a path segment *is* a
+  utility page (`JUNK_URL_SEGMENTS`: login, datenschutz, impressum …). Career words
+  are never junk.
+- **The jobness heuristic is for scraped links only.** `is_structured_source()`:
+  a portal API, a platform reader or JobPosting data delivers postings by
+  construction; only `direct_*` results can be menu entries.
+- **A posting marker is evidence in any language** (`POSTING_TITLE_MARKERS`, data):
+  (m/w/d), (h/f), (all), a workload %, Mitarbeiter:in / Koch*in / Analytiker/-in,
+  EFZ, HF, CFC.
 
 ### Capture is not enrichment
 
@@ -1683,6 +1793,11 @@ set rather than an error — the failure mode is always a blank screen.
     transplanted domain vocabulary; wrong role named or a repeated achievement
     is a hard grounding finding. See §0.16.
 
+23. **A filter that refuses a posting must name evidence, in any language.**
+    Whole tokens, never substrings; structured sources are never judged by a
+    scraper heuristic. A storage filter that discards silently is the §0.2
+    cardinal failure. See §5 "Storage refuses page furniture".
+
 ### Known gaps (not yet fixed)
 
 > Recorded deliberately per §0.3 — accepted decisions, not oversights.
@@ -1716,14 +1831,43 @@ set rather than an error — the failure mode is always a blank screen.
 - **`SECRET_KEY` has two sources of truth.** `auth.py` reads `os.getenv` at
   import and ignores `settings.secret_key`, falling back to the dev default
   committed in the repo. *(X1)*
-- **The biggest employers have never produced a job.** UBS, Google, ABB, SBB,
-  Logitech, Endress+Hauser, CERN, EPFL, the Federal Administration and the
-  Basel cantons are registered, active and score 90+, yet `max(first_seen_at)` is
-  NULL for every one: their career sites are Workday / SuccessFactors / custom
-  JS apps the generic crawler cannot read. `ats_identity` already recognises the
-  platforms for *applying*; listing needs ATS adapters (Workday CXS search API,
-  SuccessFactors job feed) added to the ingestion tier. 89% of new jobs in the
-  week to 2026-12-01 came from consolidators (job-room two thirds).
+- **Employer career sites still out of reach** after career-site capture (§5
+  "Employer career sites"): UBS, Swiss Life, Holcim (HTTP 403/404 to a plain
+  client), SBB and Schindler (SuccessFactors *classic* `career?company=` boards,
+  no adapter yet), the Federal Administration, ETH, EPFL, the Basel cantons
+  (custom apps with no sitemap job pages), Google. Each needs either a corrected
+  source URL (several registry URLs are wrong — Syngenta and Swissquote pointed
+  at a SmartRecruiters `/karriere` board that is not theirs) or a platform
+  adapter. The capture log names the reason per source.
+- **Swiss source coverage after the 2026-12-02 audit: 128 of 206 distinct sites
+  produce** (25 more rows are duplicates). The rest, by cause — each needs a
+  different fix:
+  29 `no_yield` (reachable, nothing read: Oracle HCM (ELCA), Teamtailor (ERNI),
+  shared-host SuccessFactors without a company id (Belimo), EPFL, Baloise, KPMG
+  global, recruiter pages that are their home page — Albedis, Agap2, Kienbaum);
+  22 `unreachable` (DNS/TLS failures — several recruiters no longer exist; an
+  admin should deactivate after confirming); 19 `http_404` (moved — run URL
+  rediscovery, which proposes, never rewrites); 7 `blocked` (UBS, Swiss Life,
+  PSI, Basel-Landschaft, UN, Monster, Jooble — need a browser fetch or another
+  route). Platform readers still missing: Oracle HCM, Teamtailor, Refline.
+- **The keyword pass still lets some page furniture through** on generic sites
+  (GKB culture pages, "More about …" links): ~40 rows a run, kept because removing
+  the keyword pass would lose real postings on sites the structural selector
+  misses. Eligibility keeps them out of My Matches.
+- **One posting from two sources is two jobs.** Deduplication is by URL, so a
+  Coop or Hirslanden ad captured from jobs.ch *and* from the employer's own site
+  is stored twice: 527 of 5,803 jobs new on 2026-12-01 (9%) share title and
+  employer with a job from another source. Fix: a posting key (normalised
+  title + `employer_core` + city) at Stage 1, keeping one row and preferring the
+  employer-site URL, since that is where the application is made (§0.14).
+- **Premium executive search publishes no mandates.** Egon Zehnder, Spencer
+  Stuart, Heidrick & Struggles, Russell Reynolds, Korn Ferry, Odgers, Boyden,
+  Stanton Chase and the Swiss boutiques (Jörg Lienert, Schilling, Witena, Knight
+  Gianella) were probed on 2026-12-01: their sites carry articles and office
+  pages, not openings. The mandates they do advertise reach the catalogue
+  through job-room and jobs.ch under the firm's name (143 live). The channel
+  for the rest is the firms' candidate registration and relationships — a
+  product feature (outreach), not a crawler.
 - **Listing chains end at another listing.** job-room ads often point to
   jobscout24 or jobwinner, which are listings too; they stop as
   `[consolidator_unresolved]` (correct — nothing is filled) but cannot be applied
@@ -1780,7 +1924,9 @@ The table lists the main suites:
 | `test_weekly_capture.py` | 17 | Overlap guard, stale-run reaping, exit codes, task visibility, WAL config |
 | `test_claim_grounding.py` | 33 | Full-profile assembly, ungrounded credentials, acronym re-expansion, false-positive avoidance, end-to-end gate |
 | `test_profile_change.py` | 14 | Stale marking, debounce, no-concurrency, endpoint hooks, document skill categorisation |
-| `test_source_qualification.py` | 25 | Yield-not-appearance, stale-label bug, two strikes, diagnosis mapping, country-agnostic sweep |
+| `test_source_qualification.py` | 30 | Yield-not-appearance, stale-label bug, two strikes, diagnosis mapping, country-agnostic sweep, duplicate rows, one HTTP identity |
+| `test_storage_junk_filter.py` | 27 | Whole-token junk rules; career words and /home/ never junk; structured sources skip the scraper heuristic; posting markers in DE/FR/EN; the storage path itself |
+| `test_listing_links.py` | 11 | Postings are the repeated link shape: filters, actions, articles, home pages, button labels, description links; structure first with the keyword pass kept |
 | `test_source_rediscovery.py` | 46 | Propose-never-rewrite, candidate ranking, link counting, dedup, sweep scope |
 | `test_job_liveness.py` | 53 | Closure tiers 0-4, two-strike retirement, UNKNOWN never means dead |
 | `test_llm_governance.py` | 27 | Closed provider set, daily cap, loop detection, issue registry, banner endpoint |
@@ -1808,6 +1954,8 @@ The table lists the main suites:
 | `test_linkedin_flow.py` | 21 | LinkedIn scheduled daily; stale and failed sessions on the banner; rejected credentials never retried; unchanged credentials keep the session; evidence never in scratch/ |
 | `test_letter_language.py` | 8 | Letter salutation, labels and date in the letter's language; DSGVO grounded by GDPR, revDSG not; orchestrator run state outside run() |
 | `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
+| `test_portal_capture.py` | 7 | jobs.ch paged until caught up; lookalike boards not routed to the jobs.ch API; a slow paged capture keeps what it read |
+| `test_career_sites.py` | 26 | Country not city; foreign named country excludes; Workday empty-board fallback; SF feed market filter; bad SmartRecruiters URL is not a zero; locale dedupe; local-site rule; category pages; recruiter never the employer; scraper still runs on nothing |
 
 `tests/test_e2e_pipeline.py` reports **2 errors under pytest and always has** —
 it is a manual script whose functions take positional args (`user_id`, `app_id`)

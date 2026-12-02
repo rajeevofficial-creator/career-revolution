@@ -152,10 +152,8 @@ class IngestionService:
     """Fetch job listings from all active sources in the DB."""
 
     def __init__(self):
-        self.user_agent = (
-            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-            "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36"
-        )
+        from app.services.http_identity import USER_AGENT
+        self.user_agent = USER_AGENT
         self._playwright_browser = None  # Shared browser instance across calls
 
     # ── Public API ─────────────────────────────────────────────────────────────
@@ -169,6 +167,7 @@ class IngestionService:
         keyword: str = "",
         max_pages: int = 5,
         source_role: Optional[str] = None,
+        source_id: Optional[int] = None,
     ) -> List[SearchResult]:
         """
         Route a single source to the best available ingestion strategy.
@@ -191,8 +190,32 @@ class IngestionService:
 
         # Tier 2 — ATS Public APIs (structured, no scraping needed)
         ats = self._detect_ats(source_url)
-        if ats:
+        if ats and ats["type"] != "workday":
             return await self._ingest_ats(source_name, source_url, ats, location_filter)
+
+        # Tier 2b — the employer's own career site, through the platform behind
+        # it (Workday, SmartRecruiters, SuccessFactors) or its sitemap +
+        # JobPosting data (app/services/career_sites.py). 75 of 106 employer
+        # sources had produced nothing: their listings are rendered from a
+        # platform API the link scraper never sees. A platform that answers
+        # The posting's own data decides the market.
+        # A recruiter's own board (Hays, Robert Walters, a search boutique) is
+        # read the same way; its postings name the client or nobody, never the
+        # recruiter as the employer (§5 invariant 6).
+        is_recruiter = source_type == "boutique_recruiter"
+        if source_role != "consolidator" or is_recruiter:
+            from app.services.career_sites import capture_career_site, employer_from_source_name
+            hint = employer_from_source_name(source_name) if not is_recruiter and (
+                source_role == "employer" or source_type == "company_career_page") else None
+            loop = asyncio.get_event_loop()
+            report = await loop.run_in_executor(
+                None, lambda: capture_career_site(source_name, source_url, location_filter or "Switzerland",
+                                                  company_hint=hint, source_id=source_id,
+                                                  recruiter_name=source_name if is_recruiter else None))
+            if report.results:
+                return report.results
+            # Nothing from the career-site route: the link scraper still runs, so
+            # a source it served before (Swissquote, Syngenta) never regresses.
 
         # Tier 3/4 — Generic HTML/JS scraping with pagination.
         # On a company career page the source *is* the employer; on a portal or
@@ -241,6 +264,7 @@ class IngestionService:
                         self.ingest_from_source(
                             src["name"], src["url"], src.get("source_type", ""),
                             source_role=src.get("source_role"),
+                            source_id=src.get("id"),
                             location_filter=location_filter,
                             keyword=kw_to_use,
                         ),
@@ -704,7 +728,8 @@ class IngestionService:
         return all_results
 
     async def _fetch_html_requests(self, url: str) -> str:
-        headers = {"User-Agent": self.user_agent}
+        from app.services.http_identity import browser_headers
+        headers = browser_headers()
         try:
             loop = asyncio.get_event_loop()
             resp = await loop.run_in_executor(
@@ -787,6 +812,7 @@ class IngestionService:
 
         soup = BeautifulSoup(html, "html.parser")
         results, next_pages = [], []
+        seen_before = set(seen_links)   # links from earlier pages of this source
 
         # Known ATS external domains — always allow links to these even if cross-domain
         ats_domains = {
@@ -874,4 +900,25 @@ class IngestionService:
             if len(results) >= 60:
                 break
 
+        # Structure first (app/services/listing_links.py): the postings are the
+        # largest group of same-shaped, identified links. The keyword pass above
+        # stays as a second opinion so no source that works today loses a job;
+        # its menu links are refused at storage, as before.
+        from app.services.listing_links import anchors_from_html, posting_links
+
+        def same_site(netloc: str) -> bool:
+            a, b = netloc.lower().split("."), base_netloc.lower().split(".")
+            return a[-2:] == b[-2:] or any(ats in netloc for ats in ats_domains)
+
+        structural = []
+        for post in posting_links(anchors_from_html(soup, page_url), page_url):
+            url = normalize(post.url)
+            if not same_site(urlparse(url).netloc) or url in seen_before or url in {r.url for r in structural}:
+                continue
+            seen_links.add(url)
+            structural.append(SearchResult(title=post.title[:120], company=company_hint, url=url,
+                                           snippet="", source=f"direct_{source_name}", source_db_id=None))
+        if structural:
+            known = {r.url for r in structural}
+            results = structural + [r for r in results if r.url not in known]
         return results, next_pages

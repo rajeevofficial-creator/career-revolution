@@ -66,8 +66,7 @@ from app.services.job_liveness import (
 
 logger = logging.getLogger(__name__)
 
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+from app.services.http_identity import browser_headers
 
 # Confidence in a posting's age.
 DATE_EXACT = "exact"          # the source told us when it was published
@@ -152,7 +151,7 @@ class PostingCaptureService:
 
         try:
             resp = requests.get(
-                url, headers={"User-Agent": _UA},
+                url, headers=browser_headers(),
                 timeout=self.timeout, allow_redirects=True,
             )
         except requests.RequestException as e:

@@ -30,7 +30,7 @@ from dataclasses import dataclass, field, asdict
 from typing import Callable, List, Optional, Tuple
 from urllib.parse import urljoin, urlparse
 
-_UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"}
+from app.services.http_identity import browser_headers
 
 
 @dataclass
@@ -61,7 +61,7 @@ def fetch_page(url: str, timeout: int = 15):
     door for identity and target resolution — sealed in tests (conftest)."""
     try:
         import requests
-        r = requests.get(url, headers=_UA, timeout=timeout, allow_redirects=True)
+        r = requests.get(url, headers=browser_headers(), timeout=timeout, allow_redirects=True)
         return (r.url or url), (r.text if r.status_code == 200 else None)
     except Exception:
         return url, None

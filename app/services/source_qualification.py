@@ -52,8 +52,7 @@ from app.models.database import JobOpportunity, JobSource
 
 logger = logging.getLogger(__name__)
 
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+from app.services.http_identity import browser_headers
 
 # ── Maturity levels ──────────────────────────────────────────────────────────
 QUALIFIED = "qualified"        # gate 6 passed: produced jobs recently
@@ -71,6 +70,54 @@ DIAG_NOT_FOUND = "http_404"
 DIAG_BLOCKED = "blocked"
 DIAG_UNREACHABLE = "unreachable"
 DIAG_NEVER_CRAWLED = "never_crawled"
+DIAG_DUPLICATE = "duplicate"
+
+# Hosts shared by many employers: the tenant, not the domain, is the site.
+_SHARED_PLATFORM_DOMAINS = (
+    "myworkdayjobs.com", "smartrecruiters.com", "successfactors.com", "successfactors.eu",
+    "greenhouse.io", "lever.co", "recruitee.com", "personio.de", "personio.com",
+    "teamtailor.com", "workable.com", "refline.ch", "umantis.com", "join.com",
+)
+_TWO_LEVEL_SUFFIXES = ("co.uk", "com.au", "co.jp", "com.sg", "co.in", "com.br")
+
+
+def site_key(url: str) -> str:
+    """The site a registry URL reads, for spotting two rows that read the same one.
+
+    The registered domain (www.job-room.ch/x and job-room.ch/y are one site);
+    on a host shared by many employers, the tenant — its subdomain or first path
+    segment — because two Workday or SmartRecruiters rows are different employers.
+    """
+    from urllib.parse import urlparse
+    u = urlparse(url if "://" in (url or "") else "https://" + (url or ""))
+    host = (u.hostname or "").lower()
+    labels = host.split(".")
+    n = 3 if ".".join(labels[-2:]) in _TWO_LEVEL_SUFFIXES else 2
+    domain = ".".join(labels[-n:])
+    if domain in _SHARED_PLATFORM_DOMAINS:
+        seg = next((x for x in u.path.split("/") if x), "")
+        return f"{host}/{seg.lower()}"
+    return domain
+
+
+def duplicate_rows(sources: List[Any], productive_ids: set) -> Dict[int, Any]:
+    """{id of a silent row: the row it duplicates} — a row is a duplicate when
+    another active row reads the same site and is productive (or, when none of
+    them is, has the lowest id). A productive row is never a duplicate: Michael
+    Page's Basel and IT searches are one domain and both produce."""
+    groups: Dict[str, List[Any]] = {}
+    for src in sources:
+        groups.setdefault(site_key(src.url), []).append(src)
+    dupes: Dict[int, Any] = {}
+    for rows in groups.values():
+        if len(rows) < 2:
+            continue
+        rows = sorted(rows, key=lambda r: r.id)
+        primary = next((r for r in rows if r.id in productive_ids), rows[0])
+        for r in rows:
+            if r.id != primary.id and r.id not in productive_ids:
+                dupes[r.id] = primary
+    return dupes
 
 #: How far back "recently produced jobs" reaches. Five weekly cycles, so a
 #: source that misses one or two runs is not condemned for it.
@@ -99,7 +146,7 @@ def check_reachability(url: str, timeout: int = 20) -> Dict[str, Any]:
                 "detail": f"Not an http(s) URL: {url!r}", "status": None}
 
     try:
-        resp = requests.get(url, headers={"User-Agent": _UA},
+        resp = requests.get(url, headers=browser_headers(),
                             timeout=timeout, allow_redirects=True)
     except requests.RequestException as e:
         return {"ok": False, "diagnosis": DIAG_UNREACHABLE,
@@ -278,12 +325,38 @@ async def qualify_all(db: Session, country: Optional[str] = None,
     # Yield first for everything — pure database work, no network.
     still_unknown: List[JobSource] = []
     results: List[Dict[str, Any]] = []
+    productive_ids = set()
     for s in sources:
         y = compute_yield(db, s.id)
         if y["productive"]:
+            productive_ids.add(s.id)
             results.append(qualify_source(db, s, check_http=False))
         else:
             still_unknown.append(s)
+
+    # A second registry row for a site another row already reads produces
+    # nothing of its own: every posting's URL is credited to the first row.
+    # Measured 2026-12-02: 38 of 131 silent Swiss sources were such rows
+    # (job-room x4, the Federal Administration x6, Geneva x4, LHH x3 …) and were
+    # reported as dead sources. Labelled, never deactivated — that is the admin's.
+    dupes = duplicate_rows(sources, productive_ids)
+    silent = []
+    for s in still_unknown:
+        primary = dupes.get(s.id)
+        if primary is None:
+            silent.append(s)
+            continue
+        y = compute_yield(db, s.id)
+        s.jobs_last_run = y["recent"]
+        s.last_productive_at = y["last_productive_at"]
+        s.last_validated_at = datetime.utcnow()
+        s.maturity_level = UNPRODUCTIVE
+        s.diagnosis = DIAG_DUPLICATE
+        s.diagnosis_detail = (f"Same site as #{primary.id} ({primary.name}); its postings are "
+                              f"credited there. Deactivate this row if it adds no distinct listing.")[:500]
+        s.validation_failures = 0
+        results.append({"source_id": s.id, "level": UNPRODUCTIVE, "diagnosis": DIAG_DUPLICATE, "recent": 0})
+    still_unknown = silent
     db.commit()
 
     # Only the silent ones need a probe, which keeps a monthly sweep cheap once
@@ -397,11 +470,17 @@ def registry_health(db: Session, country: Optional[str] = None) -> Dict[str, Any
 
     total = len(sources)
     qualified = by_level.get(QUALIFIED, 0)
+    # Duplicate rows are not sites: the honest denominator is distinct sites.
+    duplicates = by_diagnosis.get(DIAG_DUPLICATE, 0)
+    sites = total - duplicates
     return {
         "country": country,
         "active_sources": total,
+        "duplicate_rows": duplicates,
+        "distinct_sites": sites,
         "qualified": qualified,
         "qualified_pct": round(100 * qualified / total) if total else 0,
+        "qualified_pct_of_sites": round(100 * qualified / sites) if sites else 0,
         "by_level": by_level,
         "by_diagnosis": by_diagnosis,
         "yield_window_days": YIELD_WINDOW_DAYS,

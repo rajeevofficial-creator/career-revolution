@@ -320,3 +320,66 @@ class TestRegistryHealthIsHonest:
             "the operator must be able to see WHY sources are dead, not just "
             "how many"
         )
+
+
+# ── Duplicate registry rows (2026-12-02 source audit) ───────────────────────
+
+class TestDuplicateRowsAreNotDeadSources:
+    """38 of 131 silent Swiss sources were a second row for a site another row
+    already reads (job-room x4, the Federal Administration x6, Geneva x4 …):
+    every posting is credited to the first row, so the others looked dead."""
+
+    def test_site_key_is_the_domain_and_the_tenant_on_shared_platforms(self):
+        assert sq.site_key("https://www.job-room.ch/view/job-search") == sq.site_key("https://job-room.ch/x")
+        assert sq.site_key("https://lonza.wd3.myworkdayjobs.com/Lonza") != \
+            sq.site_key("https://juliusbaer.wd3.myworkdayjobs.com/External")
+        assert sq.site_key("https://careers.smartrecruiters.com/CERN") != \
+            sq.site_key("https://careers.smartrecruiters.com/SGS")
+        assert sq.site_key("https://www.example.co.uk/jobs") == "example.co.uk"
+
+    def test_a_silent_second_row_is_labelled_duplicate_of_the_productive_one(self, db):
+        import asyncio
+        main = _source(db, name="SECO / RAV Job-Room", url="https://www.job-room.ch/job-search")
+        _job(db, main)
+        twin = _source(db, name="Work.swiss (Job-Room)", url="https://www.job-room.ch/job-search/job-vacancies")
+        with patch.object(sq, "check_reachability", side_effect=AssertionError("a duplicate is not probed")):
+            asyncio.run(sq.qualify_all(db, check_http=True))
+        db.refresh(twin)
+        assert twin.diagnosis == sq.DIAG_DUPLICATE
+        assert f"#{main.id}" in twin.diagnosis_detail
+        assert twin.maturity_level != sq.QUALIFIED
+        assert main.diagnosis == sq.DIAG_OK
+
+    def test_two_productive_rows_on_one_domain_are_both_kept(self, db):
+        a = _source(db, name="Michael Page Basel", url="https://www.michaelpage.ch/jobs/basel")
+        b = _source(db, name="Michael Page IT", url="https://www.michaelpage.ch/jobs/it")
+        _job(db, a)
+        _job(db, b)
+        assert sq.duplicate_rows([a, b], {a.id, b.id}) == {}
+
+    def test_health_reports_distinct_sites(self, db):
+        import asyncio
+        main = _source(db, url="https://www.ge.ch/offres")
+        _job(db, main)
+        _source(db, url="https://www.ge.ch/travailler-etat")
+        asyncio.run(sq.qualify_all(db, check_http=False))
+        h = sq.registry_health(db)
+        assert h["duplicate_rows"] == 1 and h["distinct_sites"] == h["active_sources"] - 1
+        assert h["qualified_pct_of_sites"] == 100
+
+
+# ── One HTTP identity ──────────────────────────────────────────────────────
+
+def test_capture_and_validation_send_an_accept_header():
+    """group.schindler.com answered 406 to a bare User-Agent and 200 with an
+    Accept header: 119 Swiss jobs behind a header nobody sent."""
+    import pathlib
+    import re
+    from app.services.http_identity import browser_headers
+    assert browser_headers()["Accept"].startswith("text/html")
+    root = pathlib.Path(__file__).resolve().parents[1] / "app" / "services"
+    for name in ("career_sites", "source_qualification", "source_rediscovery", "posting_capture",
+                 "job_liveness", "job_enrichment", "ats_identity", "job_room", "consolidator_resolver"):
+        src = (root / f"{name}.py").read_text(encoding="utf-8")
+        assert not re.search(r'headers=\{"User-Agent"', src), f"{name} builds its own headers"
+        assert "browser_headers" in src, f"{name} does not use the shared identity"

@@ -159,8 +159,7 @@ CLOSURE_PHRASES = [
     "posizione chiusa",
 ]
 
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+from app.services.http_identity import browser_headers
 
 
 class JobLivenessService:
@@ -217,7 +216,8 @@ class JobLivenessService:
             )
 
         # Known non-posting editorial, advice, or category hierarchy paths
-        if any(frag in path for frag in _NON_POSTING_PATH_FRAGMENTS):
+        from app.services.listing_links import is_editorial_path
+        if any(frag in path for frag in _NON_POSTING_PATH_FRAGMENTS) or is_editorial_path(path):
             return LivenessVerdict(
                 NOT_A_POSTING,
                 "URL is a category or editorial page, not a job posting",
@@ -258,7 +258,7 @@ class JobLivenessService:
 
         try:
             resp = requests.get(
-                url, headers={"User-Agent": _UA},
+                url, headers=browser_headers(),
                 timeout=self.timeout, allow_redirects=True,
             )
         except requests.RequestException as e:

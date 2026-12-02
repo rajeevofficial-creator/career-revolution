@@ -53,8 +53,7 @@ from app.models.database import JobSource
 
 logger = logging.getLogger(__name__)
 
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/122.0.0.0 Safari/537.36")
+from app.services.http_identity import browser_headers
 
 #: Any href on the page. Job-shaped ones are selected by JOB_HREF_RE below.
 #:
@@ -391,7 +390,7 @@ def site_root(url: str) -> str:
 
 def _fetch(url: str, timeout: int = 15):
     try:
-        return requests.get(url, headers={"User-Agent": _UA},
+        return requests.get(url, headers=browser_headers(),
                             timeout=timeout, allow_redirects=True)
     except requests.RequestException:
         return None

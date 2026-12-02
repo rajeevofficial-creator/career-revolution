@@ -68,8 +68,7 @@ CLOSED_STATUSES = frozenset({"CANCELLED", "ARCHIVED", "REJECTED"})
 #: already hold, so it is UNKNOWN rather than guessed in either direction.
 
 _TIMEOUT = 15
-_UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-       "(KHTML, like Gecko) Chrome/124.0 Safari/537.36")
+from app.services.http_identity import browser_headers, JSON_ACCEPT
 
 
 def is_job_room_url(url: Optional[str]) -> bool:
@@ -209,7 +208,7 @@ def fetch_ad(url_or_id: str, session: Optional[requests.Session] = None) -> Opti
     try:
         r = getter(
             API_URL.format(id=ad_id),
-            headers={"User-Agent": _UA, "Accept": "application/json"},
+            headers=browser_headers(JSON_ACCEPT),
             timeout=_TIMEOUT,
         )
     except requests.RequestException as e:

@@ -42,6 +42,17 @@ ISO_CODES: Dict[str, str] = {
     "CA": "Canada", "IN": "India", "AE": "UAE",
 }
 
+# ISO 3166-1 alpha-3 -> canonical name. Workday ("CHE"), SuccessFactors
+# ("Rapperswil-Jona, CHE") and many ATS feeds use the three-letter code.
+ISO3_CODES: Dict[str, str] = {
+    "CHE": "Switzerland", "DEU": "Germany", "AUT": "Austria", "GBR": "UK",
+    "USA": "USA", "FRA": "France", "NLD": "Netherlands", "SWE": "Sweden",
+    "DNK": "Denmark", "NOR": "Norway", "FIN": "Finland", "IRL": "Ireland",
+    "LUX": "Luxembourg", "BEL": "Belgium", "ESP": "Spain", "ITA": "Italy",
+    "POL": "Poland", "SGP": "Singapore", "AUS": "Australia", "CAN": "Canada",
+    "IND": "India", "ARE": "UAE",
+}
+
 # Native-language and colloquial names.
 ALIASES: Dict[str, str] = {
     "schweiz": "Switzerland", "suisse": "Switzerland", "svizzera": "Switzerland",
@@ -175,6 +186,8 @@ def normalize_country(value: Optional[str]) -> Optional[str]:
     # 3. Bare ISO code, whole-string only ("CH", not any word containing "ch").
     if raw.upper() in ISO_CODES and len(raw) <= 3:
         return ISO_CODES[raw.upper()]
+    if raw.upper() in ISO3_CODES and len(raw) == 3:
+        return ISO3_CODES[raw.upper()]
 
     # 4. Country name or alias appearing as a whole word inside a longer string
     #    (e.g. "Basel, Switzerland" or "8000 Zürich, Schweiz").
@@ -230,3 +243,34 @@ def resolve_country(profile, fallback: str = DEFAULT_COUNTRY) -> str:
         getattr(profile, "user_id", "?"), fallback,
     )
     return fallback
+
+
+def country_from_name(value: Optional[str]) -> Optional[str]:
+    """A canonical country only when *value* IS a country (name, alias, ISO-2
+    or ISO-3 code) — never by finding a city or a word inside it.
+
+    Use it to pick a country filter from a list of values: normalize_country()
+    reads "Zurich" as Switzerland, so a city facet would be taken for the
+    country and silently narrow the capture to one city."""
+    if not value or not str(value).strip():
+        return None
+    raw = str(value).strip()
+    low = raw.lower()
+    if low in _CANONICAL_LOOKUP:
+        return _CANONICAL_LOOKUP[low]
+    if low in ALIASES:
+        return ALIASES[low]
+    up = raw.upper()
+    if len(raw) == 2 and up in ISO_CODES:
+        return ISO_CODES[up]
+    if len(raw) == 3 and up in ISO3_CODES:
+        return ISO3_CODES[up]
+    return None
+
+
+def iso2_for(country: Optional[str]) -> Optional[str]:
+    """ISO alpha-2 code of a canonical country ("Switzerland" -> "CH")."""
+    for code, name in ISO_CODES.items():
+        if name == country and code != "UK":
+            return code
+    return None

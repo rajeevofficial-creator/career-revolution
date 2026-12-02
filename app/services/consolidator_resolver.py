@@ -46,10 +46,7 @@ from app.services import job_room
 logger = logging.getLogger(__name__)
 
 _TIMEOUT = 12
-_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
-    "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-)
+from app.services.http_identity import browser_headers, JSON_ACCEPT
 
 #: `JobSource.source_type` values that are consolidators / job boards rather than
 #: a single employer's own career portal.
@@ -256,7 +253,7 @@ def fetch_jobs_ch_ad(url_or_id: str, session: Optional[requests.Session] = None)
     try:
         r = getter(
             _JOBS_CH_API_URL.format(id=ad_id),
-            headers={"User-Agent": _UA, "Accept": "application/json"},
+            headers=browser_headers(JSON_ACCEPT),
             timeout=_TIMEOUT,
         )
     except requests.RequestException as e:

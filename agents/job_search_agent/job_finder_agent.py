@@ -14,6 +14,7 @@ import json
 import logging
 import asyncio
 import re
+from urllib.parse import urlparse
 from datetime import datetime, timedelta
 from typing import Dict, List, Any, Optional, Tuple
 from sqlalchemy import func, or_, and_
@@ -63,21 +64,51 @@ JOB_NOUNS = {
     'executive', 'president', 'vp', 'cto', 'cfo', 'coo', 'ceo',
 }
 
-JUNK_KEYWORDS = {
-    "cookie", "faq", "privacy", "settings", "terms", "policy", "feedback",
-    "newsletter", "contact us", "dashboard", "login", "register",
-    "forgot password", "results for", "search categories", "bestellen",
-    "abo", "subscribe", "sort ascending", "sort descending", "sort by",
-    "view all", "next page", "previous page", "inhalt", "summary",
-    "navigation", "menu", "footer", "header", "this month", "last two weeks",
-    "last 24h", "anytime", "posted within", "relevance", "imprint",
-    "impressum", "legal notice", "copyright", "home", "search for",
-    "finde deinen job", "find your job", "bewerben", "kategorien",
-    "search jobs", "karriere", "vacancies at", "search open",
-    "open positions", "current openings", "all jobs", "explore jobs",
-    "search and apply", "date posted", "this week", "view jobs in",
-    "apply now", "work at",
+# Page furniture that a link scraper picks up as a "job". Two tables, because a
+# title and a URL fail differently — and both are matched as WHOLE tokens
+# (§5 invariant 4). Until 2026-12-02 one table was matched as substrings of the
+# title AND the URL: "karriere" is in nearly every German career-site job URL
+# (all 100 KSBL and 42 Interroll postings were discarded after being read),
+# "home" is in every Federal Administration and Swiss Life URL (/de/home/…),
+# "abo" is inside "Laborant/in", and "policy" / "dashboard" are real job titles.
+JUNK_TITLE_PHRASES = {
+    "cookie", "cookies", "cookie settings", "faq", "privacy", "privacy policy", "cookie policy",
+    "terms of use", "terms and conditions", "newsletter", "contact us", "login", "log in",
+    "sign in", "forgot password", "results for", "search categories", "bestellen", "subscribe",
+    "sort ascending", "sort descending", "sort by", "view all", "next page", "previous page",
+    "navigation", "footer", "this month", "last two weeks", "last 24h", "anytime",
+    "posted within", "relevance", "imprint", "impressum", "legal notice", "copyright",
+    "search for", "finde deinen job", "find your job", "jetzt bewerben", "kategorien",
+    "search jobs", "vacancies at", "search open", "open positions", "current openings",
+    "all jobs", "explore jobs", "search and apply", "date posted", "this week", "view jobs in",
+    "apply now", "work at", "job alert", "job alerts", "jobabo", "merkliste", "saved jobs",
 }
+
+# A URL is junk only when one of its path segments IS a utility page.
+JUNK_URL_SEGMENTS = {
+    "login", "logout", "signin", "sign-in", "register", "registration", "privacy",
+    "privacy-policy", "datenschutz", "cookie", "cookies", "cookie-policy", "impressum",
+    "imprint", "legal-notice", "newsletter", "faq", "contact", "kontakt", "terms", "agb",
+    "settings", "dashboard", "feedback", "subscribe", "sitemap", "merkliste", "saved-jobs",
+}
+
+_TOKEN = re.compile(r"[^\W_]+", re.UNICODE)
+
+
+def junk_reason(title: str, url: str) -> Optional[str]:
+    """Why a scraped (title, url) is page furniture rather than a posting, or
+    None. Whole tokens only: a phrase must occur as a run of whole words in the
+    title; a URL must have a path segment that is exactly a utility page."""
+    words = _TOKEN.findall((title or "").lower())
+    padded = " " + " ".join(words) + " "
+    for phrase in JUNK_TITLE_PHRASES:
+        if " " + phrase + " " in padded:
+            return f"title: {phrase}"
+    path = urlparse(url or "").path.lower()
+    for seg in path.split("/"):
+        if seg in JUNK_URL_SEGMENTS:
+            return f"url: /{seg}"
+    return None
 
 # Professional domains unrelated to a technology career. Matched against the
 # job TITLE only, as positive evidence, by the Stage 2 eligibility gate.
@@ -202,6 +233,27 @@ MAX_TITLE_CHARS = 120
 #: title. Its presence proves the whole card was captured.
 RELATIVE_DATE_IN_TITLE = re.compile(
     r"\b\d+\s+(?:day|hour|week|month|minute)s?\s+ago\b", re.I)
+
+
+# What a posting title carries and a menu link does not, in the product's
+# languages: a gender marker, a workload, a gendered German suffix, a Swiss
+# qualification. Data — extend it, never branch on it.
+POSTING_TITLE_MARKERS = re.compile(
+    r"\((?:[mwfhdxa]\s*/\s*){1,3}[mwfhdxa]\)"           # (m/w/d) (w/m/d) (h/f) (f/h/x)
+    r"|\((?:all|alle|a|tous|toutes|tutti|gn)\)"         # (all) (alle) (a)
+    r"|\d{1,3}\s*%"                                     # 80%, 50 - 100 %
+    r"|\w(?::in|\*in|/-?in|_in|\*r|:r)\b"               # Mitarbeiter:in, Koch*in, Analytiker/-in
+    r"|\b(?:EFZ|EBA|HF|FH|CFC|AFP)\b",                  # Swiss qualification levels
+    re.UNICODE | re.IGNORECASE)
+
+
+def is_structured_source(source: Optional[str]) -> bool:
+    """A result from a portal API, a platform reader or JobPosting data is a
+    posting by construction; only a scraped link ("direct_*") needs the jobness
+    heuristic. Measured 2026-12-02: the heuristic discarded 3,737 candidates a
+    run — 1,433 jobs.ch API postings among them ("Pflegefachfrau HF 50 - 100%
+    (m/w/d)": three words, none on an English noun list)."""
+    return not (source or "").startswith("direct_")
 
 
 GENERIC_SECTION_TITLES = {
@@ -384,7 +436,7 @@ class JobFinderAgent:
             u_lower = job_url.lower()
 
             # 1. Junk URL / title
-            if any(w in t_lower for w in JUNK_KEYWORDS) or any(w in u_lower for w in JUNK_KEYWORDS):
+            if junk_reason(job_title, job_url):
                 continue
 
             # 1b. Category Landing Page Filter (e.g. "Business Applications IT Manager Jobs" or category URLs)
@@ -419,13 +471,17 @@ class JobFinderAgent:
             if t_lower.strip() in GENERIC_SECTION_TITLES:
                 continue
 
-            # 5. Jobness heuristic — real jobs have specific titles
-            words = [w for w in t_lower.split() if len(w) > 2]
-            if len(words) < 5 and not any(noun in t_lower for noun in JOB_NOUNS):
-                continue
+            # 5. Jobness heuristic — for SCRAPED links only, which may be menu
+            #    entries. A structured source delivers postings (see
+            #    is_structured_source); a posting marker is evidence in any
+            #    language. One-word titles stay refused either way.
             title_words = [w for w in t_lower.split() if len(w) > 1]
             if len(title_words) < 2 and t_lower not in JOB_NOUNS:
                 continue
+            if not is_structured_source(getattr(candidate, "source", None))                     and not POSTING_TITLE_MARKERS.search(job_title):
+                words = [w for w in t_lower.split() if len(w) > 2]
+                if len(words) < 5 and not any(noun in t_lower for noun in JOB_NOUNS):
+                    continue
 
             # --- Extract metadata from job content (no profile needed) ---
             # Prefer a real posting body over the listing teaser: attribute
