@@ -1839,17 +1839,29 @@ set rather than an error — the failure mode is always a blank screen.
   source URL (several registry URLs are wrong — Syngenta and Swissquote pointed
   at a SmartRecruiters `/karriere` board that is not theirs) or a platform
   adapter. The capture log names the reason per source.
-- **Swiss source coverage after the 2026-12-02 audit: 128 of 206 distinct sites
-  produce** (25 more rows are duplicates). The rest, by cause — each needs a
-  different fix:
-  29 `no_yield` (reachable, nothing read: Oracle HCM (ELCA), Teamtailor (ERNI),
+- **Swiss source coverage after the 2026-12-02 registry clean-up: 128 of 188
+  active rows produce (68%).** Removed that day (deactivated with the reason in
+  `validation_notes`, never deleted; backup `career_revolution.db.bak_registry_*`):
+  25 duplicate rows, 17 confirmed dead (10 domains gone, 3 redirected to another
+  business or a parking page, 4 refusing or timing out on ports 80 and 443), and
+  2 superseded (Alpha.ch = Alpha-Jobs; Gulp now serves randstad.ch). Proposals:
+  4 accepted (Swisslinx, Implenia, Flughafen Zürich, Canton Vaud; reset to `new`
+  until a capture proves yield), 5 rejected (foreign or non-listing pages). The
+  60 still silent, by cause: 31 `no_yield` (Oracle HCM (ELCA), Teamtailor,
   shared-host SuccessFactors without a company id (Belimo), EPFL, Baloise, KPMG
-  global, recruiter pages that are their home page — Albedis, Agap2, Kienbaum);
-  22 `unreachable` (DNS/TLS failures — several recruiters no longer exist; an
-  admin should deactivate after confirming); 19 `http_404` (moved — run URL
-  rediscovery, which proposes, never rewrites); 7 `blocked` (UBS, Swiss Life,
-  PSI, Basel-Landschaft, UN, Monster, Jooble — need a browser fetch or another
-  route). Platform readers still missing: Oracle HCM, Teamtailor, Refline.
+  global, recruiter home pages — Albedis, Agap2, Kienbaum); 16 `http_404` (no
+  usable proposal); 5 `unreachable` but alive (iET and Accurio answer 409, RM
+  Group serves only plain HTTP, Basel-Stadt moved to bs.ch, Swatch is slow);
+  7 `blocked` (UBS, Swiss Life, PSI, Basel-Landschaft, UN, Monster, Jooble);
+  1 `http_error` (Apsida, Cloudflare 520). Platform readers still missing:
+  Oracle HCM, Teamtailor, Refline.
+- **A deactivated source cannot keep `qualified`.** The sweep reads only active
+  rows, so the label could never be corrected: 56 inactive rows still said
+  `qualified`. `database.retire_inactive_label()` (ORM listener) hands any
+  deactivated row back to `new`; only yield promotes it after re-activation.
+- **"Manual Applications" is a bucket, not a source.** It was created active with
+  a placeholder linkedin.com/jobs URL, so every capture crawled LinkedIn under
+  that name. It is now created inactive, with the owner's country.
 - **The keyword pass still lets some page furniture through** on generic sites
   (GKB culture pages, "More about …" links): ~40 rows a run, kept because removing
   the keyword pass would lose real postings on sites the structural selector
@@ -1889,9 +1901,11 @@ set rather than an error — the failure mode is always a blank screen.
 - **Other boards are still one page.** Jobscout24, Jobwinner, Alpha-Jobs and
   similar are scraped generically from their first results page; each needs the
   same paged capture if its API supports paging.
-- **Four active job-room sources** (ids 82, 170, 399, 475) all route to the
-  same API, so the weekly crawl queries job-room four times (the incremental
-  stop keeps it to one page each). Deactivating the duplicates is an admin call.
+- **Two active job-room rows** (82, 399) both route to the same API and both
+  hold jobs, so job-room is queried twice per run. 399 cannot simply be switched
+  off: its jobs keep `source_id` 399, and an inactive source is never swept, so
+  they would never retire by absence. Fix: re-credit 399's jobs to 82, then
+  deactivate it.
 - **No numeric-claim guard and a truncated critic.** The grounding gate does
   not check figures (none were invented in the 2026-11-30 sample, but nothing
   prevents it), and `_audit_content` sees the CV cut to 2,000 characters.
@@ -1924,7 +1938,7 @@ The table lists the main suites:
 | `test_weekly_capture.py` | 17 | Overlap guard, stale-run reaping, exit codes, task visibility, WAL config |
 | `test_claim_grounding.py` | 33 | Full-profile assembly, ungrounded credentials, acronym re-expansion, false-positive avoidance, end-to-end gate |
 | `test_profile_change.py` | 14 | Stale marking, debounce, no-concurrency, endpoint hooks, document skill categorisation |
-| `test_source_qualification.py` | 30 | Yield-not-appearance, stale-label bug, two strikes, diagnosis mapping, country-agnostic sweep, duplicate rows, one HTTP identity |
+| `test_source_qualification.py` | 32 | Yield-not-appearance, stale-label bug, inactive rows lose `qualified`, manual bucket never crawled, two strikes, diagnosis mapping, country-agnostic sweep, duplicate rows, one HTTP identity |
 | `test_storage_junk_filter.py` | 27 | Whole-token junk rules; career words and /home/ never junk; structured sources skip the scraper heuristic; posting markers in DE/FR/EN; the storage path itself |
 | `test_listing_links.py` | 11 | Postings are the repeated link shape: filters, actions, articles, home pages, button labels, description links; structure first with the keyword pass kept |
 | `test_source_rediscovery.py` | 46 | Propose-never-rewrite, candidate ranking, link counting, dedup, sweep scope |

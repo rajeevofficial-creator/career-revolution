@@ -383,3 +383,32 @@ def test_capture_and_validation_send_an_accept_header():
         src = (root / f"{name}.py").read_text(encoding="utf-8")
         assert not re.search(r'headers=\{"User-Agent"', src), f"{name} builds its own headers"
         assert "browser_headers" in src, f"{name} does not use the shared identity"
+
+
+def test_a_deactivated_source_does_not_keep_the_qualified_label(db):
+    """Production 2026-12-02: 56 inactive sources still read `qualified`. The
+    sweep only validates active rows, so nothing could ever correct them, and a
+    re-activated one would be reported healthy with no evidence it yields."""
+    s = _source(db, level="qualified")
+    s.is_active = False
+    db.commit()
+    db.refresh(s)
+    assert s.maturity_level == "new"
+    other = _source(db, name="T", url="https://t.test/jobs", level="unreachable")
+    other.is_active = False
+    db.commit()
+    db.refresh(other)
+    assert other.maturity_level == "unreachable"   # a diagnosis is kept as evidence
+
+
+def test_manual_applications_bucket_is_never_crawled(client, auth_headers, db):
+    """Production 2026-12-02: the bucket row for user-added jobs was created
+    active with a placeholder linkedin.com/jobs URL, so every capture crawled
+    LinkedIn under the name "Manual Applications" — and it was counted as a
+    silent source. It is a bucket, not a source."""
+    r = client.post("/applications", headers=auth_headers, json={
+        "application_url": "https://careers.example.test/job/12345",
+        "job_title": "Analyst", "company_name": "Example AG"})
+    assert r.status_code == 200, r.text
+    bucket = db.query(JobSource).filter(JobSource.name == "Manual Applications").one()
+    assert bucket.is_active is False

@@ -486,6 +486,20 @@ def _classify_source_on_save(mapper, connection, target):
         apply_source_role(target)
     except Exception:
         pass
+    try:
+        retire_inactive_label(target)
+    except Exception:
+        pass
+
+
+def retire_inactive_label(source: "JobSource") -> None:
+    """`qualified` means demonstrated recent yield, and the validation sweep only
+    reads active sources — so an inactive row can never re-earn or lose the label.
+    Measured 2026-12-02: 56 deactivated sources still read `qualified`, never
+    validated. Deactivation hands the row back to `new`; re-activating it puts it
+    in the queue, and only yield may promote it again."""
+    if source.is_active is False and source.maturity_level == "qualified":
+        source.maturity_level = "new"
 
 
 class JobOpportunity(Base):

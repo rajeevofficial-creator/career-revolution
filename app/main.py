@@ -3995,12 +3995,18 @@ async def create_application(
             # Find or create a shared "Manual / Direct Link" source row
             manual_source = db.query(JobSource).filter(JobSource.name == "Manual Applications").first()
             if not manual_source:
+                # A bucket for user-added jobs, not a crawlable source: created
+                # inactive so capture never crawls its placeholder URL (it was
+                # active, and every run fetched linkedin.com/jobs under this name).
+                # Country comes from the owner's profile (§0.1), not a literal.
+                from app.services.country_resolver import resolve_country
+                _owner = db.query(UserProfile).filter(UserProfile.user_id == current_user.id).first()
                 manual_source = JobSource(
                     name="Manual Applications",
                     url="https://www.linkedin.com/jobs/",
                     source_type="standard_portal",
-                    country="Switzerland",
-                    is_active=True,
+                    country=resolve_country(_owner),
+                    is_active=False,
                 )
                 db.add(manual_source)
                 db.flush()
