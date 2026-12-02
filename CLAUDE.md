@@ -1337,8 +1337,9 @@ Capture records the **listing** a portal publishes, with the text and date its
 search API already returns; it makes no per-ad detail call. jobs.ch used to call
 its detail API once per ad to find the employer link — thousands of calls at full
 volume — which `_resolve_target` already does at apply time through the same API
-(§0.14). Verified on 2026-12-02: every live job is aligned for the user (0
-unscored) and none is located outside Switzerland.
+(§0.14). Verified on 2026-12-02: every live job with full text is aligned for the user.
+Some live jobs are outside Switzerland (US and Polish LinkedIn postings seen in a
+2026-12-02 sample), and the stored location cannot tell which (PENDING D9).
 
 ### Employer career sites are read through their platform
 
@@ -2089,7 +2090,7 @@ The table lists the main suites:
 | `test_letter_language.py` | 8 | Letter salutation, labels and date in the letter's language; DSGVO grounded by GDPR, revDSG not; orchestrator run state outside run() |
 | `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
 | `test_portal_capture.py` | 7 | jobs.ch paged until caught up; lookalike boards not routed to the jobs.ch API; a slow paged capture keeps what it read |
-| `test_job_store.py` | 17 | One creation site; refinement at storage; teasers queued for capture; the gate for every caller; never a teaser over a body; fast lane and LinkedIn use the store; no full text → not matched or shown; job-room text from the API; age never closes a job; market corpus keeps recently closed real jobs; fresh first in My Matches; incomplete retirement; purge off by default and never an applied job |
+| `test_job_store.py` | 18 | One creation site; refinement at storage; teasers queued for capture; the gate for every caller; never a teaser over a body; fast lane and LinkedIn use the store; no full text → not matched or shown; job-room text from the API; age never closes a job; market corpus keeps recently closed real jobs; fresh first in My Matches; incomplete retirement; purge off by default and never an applied job |
 | `test_job_sections.py` | 10 | D8: company/offer text out of role text in DE/EN/FR; flattened headings; lower-case words are not headings; employer section ends at a role sentence; half-cap; title sentence kept; escaped markdown; scoring reads role text |
 | `test_career_sites.py` | 26 | Country not city; foreign named country excludes; Workday empty-board fallback; SF feed market filter; bad SmartRecruiters URL is not a zero; locale dedupe; local-site rule; category pages; recruiter never the employer; scraper still runs on nothing |
 
@@ -2125,6 +2126,10 @@ that pytest tries to resolve as fixtures. Not a regression.
   their undo ran out of order, the stub was "restored" over the real function and
   leaked into later tests. Autouse stubs use `monkeypatch`, so every override
   undoes in strict LIFO order.
+- **Import `app.main` before blanking the environment.** It runs
+  `load_dotenv(override=True)`; its first import inside a test restored the real
+  Telegram token after the seal, so the first test of every run was unsealed.
+  Guard: `test_the_first_test_of_a_run_is_sealed`, in a fresh process.
 - Never `importlib.reload()` a settings module in a test: it replaces the
   shared object and makes unrelated tests order-dependent.
 - Fixtures live in `tests/conftest.py` (`db`, `test_user`, `client`,
