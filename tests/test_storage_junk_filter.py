@@ -99,3 +99,11 @@ def test_posting_markers_are_recognised_in_every_language(title):
 def test_menu_words_carry_no_posting_marker(title):
     from agents.job_search_agent.job_finder_agent import POSTING_TITLE_MARKERS
     assert not POSTING_TITLE_MARKERS.search(title)
+
+
+def test_a_one_word_german_title_from_a_feed_is_a_posting():
+    """437 postings a run ("Geschäftsführer:in", "Lagerist:in") were refused."""
+    from agents.job_search_agent.job_finder_agent import refusal_reason
+    for title in ("Geschäftsführer:in", "Lagerist:in", "Elektroinstallateur"):
+        assert refusal_reason(title, "https://jobs.x.ch/job/12345", "api_jobs.ch", "Switzerland") is None
+    assert refusal_reason("Übersicht", "https://x.ch/a", "direct_x", "Switzerland") is not None

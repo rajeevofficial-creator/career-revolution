@@ -219,3 +219,24 @@ def test_purge_is_off_unless_enabled(db, job_source):
     _job(db, job_source, "https://x.test/job/9", is_live=False, closed_at=now - timedelta(days=400))
     out = job_retention.enforce(db, now, purge=False)
     assert out["purge_candidates"] == 1 and out["purged"] == 0
+
+
+def test_no_write_lock_is_held_while_jobs_are_scored_or_refined(db, test_user, job_source, monkeypatch):
+    """A DELETE that matched nothing left SQLite's write lock held through the scoring
+    of 22,000 jobs; the capture started meanwhile died with "database is locked"."""
+    from agents.job_search_agent.job_finder_agent import JobFinderAgent
+    from app.services import job_store as js
+    from app.services.discovery_engine import SearchResult
+    agent = JobFinderAgent(db)
+    writing = lambda: db.connection().connection.driver_connection.in_transaction
+    seen = []
+    body = "Your responsibilities: you lead the IT department. Your profile: several years of experience. " * 6
+    real = js.refine_stored
+    monkeypatch.setattr(js, "refine_stored", lambda *a, **k: seen.append(writing()) or real(*a, **k))
+    js.store_postings(db, [SearchResult(title=f"IT Manager {i}", url=f"https://x.ch/job/{1000 + i}", snippet="", source="api_x",
+                                        description=body) for i in range(3)], country="Switzerland",
+                       default_source_id=job_source.id)
+    assert len(seen) == 3 and not any(seen)
+    js.store_postings(db, [SearchResult(title="IT Manager ohne Text", url="https://x.ch/job/2000", snippet="", source="api_x")],
+                      country="Switzerland", default_source_id=job_source.id)      # held back: its match is withdrawn
+    assert len(agent._matchable_jobs(test_user.id)) == 3 and not writing()

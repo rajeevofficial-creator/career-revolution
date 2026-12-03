@@ -1113,6 +1113,11 @@ postings — the row said failed, the banner reported a failure, and the overlap
 guard would then have allowed a second concurrent crawl. Any new externally-run
 task type must be added to that tuple.
 
+**Never hold the write lock through long work.** A DELETE or flush takes SQLite's
+write lock until commit, even when it changes nothing; alignment held it while
+scoring 22,000 jobs and the capture started meanwhile died with "database is
+locked" (2026-12-03). Compute first, then write and commit in one go.
+
 **SQLite is now shared by two processes** (the server and this CLI), so the
 engine sets `journal_mode=WAL`, `busy_timeout=30000` and `synchronous=NORMAL`.
 Without those, a capture committing ~1,000 rows while the server reads raises
@@ -1412,6 +1417,66 @@ recruiter itself stores no company (invariant 6, `is_same_org`); a named client
 is kept. The apply side already treats a recruiter's own page as the
 application target — recruiter hosts are not on `CONSOLIDATOR_HOSTS`.
 
+### The portal reader: learn a site once, prove it, replay it
+
+`app/services/portal_reader.py` (how) and `app/services/portal_recipes.py` (which
+source, when). Portals differ without limit, so nothing is written per employer:
+
+1. **Observe** — open the site in a headless browser, walk at most `MAX_PAGES` (6)
+   careers links, record links, frames and the JSON each page loads.
+2. **Propose** — every JSON list with a title, an address and two kinds of job
+   field; every group of same-shaped links.
+3. **Prove** — open sample postings. A list counts only when the postings' own
+   pages read as postings. A word in an address is never proof.
+4. **Remember** — the cheapest way that works (`json` | `html` | `browser`) in
+   `portal_recipes`. Every capture replays it; two empty replays mean learn again.
+
+A source is learned when it has no fresh job with a body, or most of its jobs have
+none (`sources_to_learn`; 12 per capture run, after the sweep). No model is called.
+By hand: `scripts/learn_portals.py` (dry run; `--apply` backs up first).
+
+| Recipe status | What capture does |
+|---|---|
+| none | built-in readers (portal API, platform, sitemap, scraper) |
+| `working` | replay; built-in readers only when it returns nothing |
+| `refuses_automation` | site left alone; an employer's ads come from the market's public portal (jobs.ch, by employer), credited to that portal's row |
+| `no_text_published`, `no_listing_found`, `moved_elsewhere`, `unreachable` | built-in readers plus the same fallback |
+
+Rules, each from a defect measured over 110 silent or weak sources:
+
+- **A refusal is respected.** 401/403/406 or a bot check on the source's own host
+  ends learning. No proxy around it either: EPFL's page linked to itself through
+  translate.goog. 429 means "slow down": tried again after 7 days. The browser
+  says it is headless.
+- **Never another organisation, country edition or consolidator.**
+  `same_organisation()` wants the registered domain, or the name plus a generic
+  word (coopjobs.ch, holcimgroup.com) — not a path (instagram.com/coop.jobs), not
+  another word (epfl-innovationpark.ch). An employer's page may otherwise lead only
+  to a known hiring platform, and never to that platform's advertisement (`utm_`).
+- **Read one level down** (`unnest`) **and join split texts.** Prospective keeps
+  the address in `links.directlink` and tasks and requirements in separate fields:
+  Coop's 2,751 jobs were read as four links.
+- **Ask for the list's true size**: a larger page where the request states one,
+  rewound to its first page, before comparing lists. The fullest proved list wins.
+- **Similar jobs on one posting's page are not the list**; postings are for
+  proof, not for walking.
+- **A page built by script gets a second, rendered try** (`render_texts`, pierces
+  web components, one page at a time per site) when capture finds no body; two
+  misses end it for that host, and the text must describe a role. **A page not
+  reached in time is not "tried"**: marking it would retire the job unread. A source
+  whose recipe says `detail: browser` is rendered even when the plain request fails
+  (PSI, K2).
+- **On a shared platform only the tenant is the employer.** Four employer sources
+  pointed at SmartRecruiters' public directory: 807 jobs of Domino's, Accor and Sixt
+  worldwide were live as Syngenta's, Swissquote's, Avaloq's and SGS's.
+  `another_boards_postings()` drops a mixed board on every capture;
+  `scripts/close_directory_leaks.py` cleans stored ones (dry run by default).
+- **A moved source is not read at its new address**, and the frequent run reads a
+  learned source whatever its old maturity label says.
+- **`JobSource.url` is never rewritten**; `MOVED` is evidence for an operator.
+- **A sitemap also reports the known postings it still lists**, or every one of
+  them collects absence strikes (City of Zurich: 462 live jobs).
+
 ### Storage refuses page furniture, never postings
 
 Audit 2026-12-02: capture read jobs that storage then threw away, silently.
@@ -1431,6 +1496,9 @@ Rules (`job_finder_agent`):
 - **The jobness heuristic is for scraped links only.** `is_structured_source()`:
   a portal API, a platform reader or JobPosting data delivers postings by
   construction; only `direct_*` results can be menu entries.
+- **One word can be a whole title** ("Geschäftsführer:in", "Lagerist:in"): the
+  one-word rule, like the jobness heuristic, is for scraped links only. It refused
+  437 postings in one run.
 - **A posting marker is evidence in any language** (`POSTING_TITLE_MARKERS`, data):
   (m/w/d), (h/f), (all), a workload %, Mitarbeiter:in / Koch*in / Analytiker/-in,
   EFZ, HF, CFC.
@@ -1457,14 +1525,43 @@ never been refined**, because refinement ran only after a detail fetch.
   longest description, the publication date and the status) — its page is an SPA
   shell. 4,200 job-room rows held 200-character extracts of an old keyword search.
 
-### A job without its full text is not shown or matched
+### A job without its own posting text is not shown or matched
 
-`MIN_DESCRIPTION_CHARS` (300). The text is the evidence the profile is matched
-against; a stored teaser is a fragment or not a posting. Such a job is captured
-once; until it has its text it is excluded from alignment (any match it held is
-withdrawn) and from both search views, and `/jobs/search` reports the count as
-`awaiting_full_text`. If capture cannot complete it within
-`INCOMPLETE_GRACE_DAYS` (3) it is retired `no_description`.
+Decided by evidence in the text, not by its length (D7). `app/services/posting_text.py`
+gives one verdict, stored in `JobOpportunity.text_defect` by an ORM listener
+whenever the text or title changes; every reader uses `has_body()` / `lacks_body()`.
+
+| Verdict | Evidence | Effect |
+|---|---|---|
+| `missing` | under 120 characters | held |
+| `page_shell` | bot check, error page, or short text dominated by one repeated phrase (navigation) | held |
+| `garbled` | UTF-8 read as Latin-1 ("fÃ¼r") | held |
+| `fragment` | under 400 characters and starts mid-sentence / inside a list, or ends in "…" | held |
+| `short_no_role` | under `MIN_DESCRIPTION_CHARS` (300) and nothing about the role | held |
+| `no_role` | longer, but no recognised role section or sentence | **matched**; captured once |
+| NULL | the posting's body | matched |
+
+Held = captured once, no match, not shown, counted as `awaiting_full_text`,
+retired `no_description` after `INCOMPLETE_GRACE_DAYS` (3). `no_role` never holds
+a job back: the phrase lists are finite and many of those postings are real.
+
+Why 300 characters was not enough (measured 2026-12-02): 1,554 job-room search
+extracts passed it and were never captured; 510 jobs.coop.ch rows were menu text;
+20 Robert Walters rows were a bot check. Causes fixed at capture:
+
+- **A highlighted search extract (`<em>`) is a snippet**, never the description.
+- **Structured data may be a one-sentence summary** (Swisslinx, Nordwand,
+  Experis: 164 characters against 2,491 on the page). `best_body()` takes the page
+  text then; complete structured data still wins.
+- **One decoder**, `http_identity.response_text()`: without a charset header
+  `requests` assumes Latin-1, and all 945 publicjobs.ch postings were garbled.
+- **Replacement is by quality, then length** (`job_store.is_better_text`): a garbled
+  copy is longer than the clean one, and an error page never replaces a body.
+- **New text drops `description_clean`.** Scoring prefers the cleaned copy, so a
+  re-captured job would have kept its old fragment's score.
+
+After changing the rules: `scripts/judge_posting_text.py` (dry run; `--apply`), and
+`scripts/recapture_jobs.py` to fetch again. Both take a backup first.
 
 Both matching entry points — Refresh's align and the Target Scoring button —
 select jobs through one method, `JobFinderAgent._matchable_jobs()`. Target
@@ -1900,7 +1997,7 @@ set rather than an error — the failure mode is always a blank screen.
     source and schedule goes through its gate, its refinement and detail capture.
     A second insert loop is how a lane skipped every rule. See §5.
 
-25. **No full text, no match.** A job below `MIN_DESCRIPTION_CHARS` is captured,
+25. **No full text, no match.** A job whose `text_defect` is a held verdict (`posting_text`) is captured,
     held back from matching and display, then retired if it cannot be completed.
     Age never closes a job; long-closed rows leave by `job_retention`, and
     market features read `market_corpus()`, never only open jobs.
@@ -1908,6 +2005,10 @@ set rather than an error — the failure mode is always a blank screen.
 26. **Score the role, not the employer.** Scoring reads `role_text()`; company
     and offer text are separated by multilingual headings and sentence evidence
     (D8). Never score a posting's "About us" or benefits as requirements.
+
+27. **A portal is learned, proved and replayed — never hand-coded per employer**,
+    and a refusal is never worked around. A list is accepted on its postings' own
+    pages. See §5 "The portal reader".
 
 ### Known gaps (not yet fixed)
 
@@ -1950,6 +2051,12 @@ set rather than an error — the failure mode is always a blank screen.
   source URL (several registry URLs are wrong — Syngenta and Swissquote pointed
   at a SmartRecruiters `/karriere` board that is not theirs) or a platform
   adapter. The capture log names the reason per source.
+- **Source coverage measured by text, 2026-12-03: 120 of 187 active rows deliver jobs
+  that mostly have their own text** (102 before the portal reader; 34 of all rows with
+  jobs hold five or fewer). 13 rows have jobs mostly without text, 54 have none: 24 no
+  listing found, 9 refuse automation, 7 moved, 5 unreachable, 8 read correctly but list
+  nothing new in the market, 1 (jobup.ch) has no recipe. Live: 27,008 jobs, 26,044
+  with text. The count below is the older, looser measure ("produced anything").
 - **Swiss source coverage after the 2026-12-02 registry clean-up: 128 of 188
   active rows produce (68%).** Removed that day (deactivated with the reason in
   `validation_notes`, never deleted; backup `career_revolution.db.bak_registry_*`):
@@ -1970,6 +2077,12 @@ set rather than an error — the failure mode is always a blank screen.
   rows, so the label could never be corrected: 56 inactive rows still said
   `qualified`. `database.retire_inactive_label()` (ORM listener) hands any
   deactivated row back to `new`; only yield promotes it after re-activation.
+- **1,200 live jobs had no listing, liveness or capture evidence for 7 days**
+  (2026-12-03, after the 807 closures: Michael Page 223, Jobscout24 176, jobs.ch 166,
+  Rocken 109, Jobwinner 89). Paged portals stop at known ads, so older ones are only checked
+  one by one. Fix: a scheduled liveness pass over every live job, oldest evidence first.
+- **Registry addresses that are wrong**: Syngenta Switzerland (126; row 31 works),
+  Swissquote (252), Avaloq (128), SGS (540). They need the employer's own board.
 - **New sources are found only on demand.** Source discovery
   (`POST /jobs/sources/run`, the Job Sourcing Agent) is a manual admin button;
   neither the weekly run nor the validation sweep scouts for new sources, and the
@@ -1980,6 +2093,16 @@ set rather than an error — the failure mode is always a blank screen.
 - **Two LinkedIn crawl rows** (2 and 624) read LinkedIn, and job-room is still
   read through two rows (82, 399); switching one off leaves its jobs unswept.
   Fix: re-credit its jobs to the primary row first.
+- **jobs.coop.ch publishes only the job title.** The text is on the newer portal,
+  jobs.coopjobs.ch, which the portal reader reads; the old rows are held and retire
+  as `no_description`. A job present on both is stored once per address.
+- **Portal reader, not solved**: data embedded in a page whose next page is not
+  `?page=2` (financejobs.ch: first 10 only), search forms that list nothing until
+  submitted (UBS, KPMG), sites whose career page names no list (EPFL redirects,
+  Canton Vaud). `portal_recipes.evidence` names the reason per source.
+- **company.sbb.ch information pages are stored as jobs** ("La terrasse
+  «biotope»", found 2026-12-02): pages with text but no posting. `no_role` marks
+  them; nothing removes them yet.
 - **"LinkedIn Personal Feed" and "Manual Applications" are buckets, not sources.**
   Both were active with a linkedin.com/jobs URL and crawled every run; both are
   now created inactive with the owner's country.
@@ -2045,7 +2168,7 @@ set rather than an error — the failure mode is always a blank screen.
 venv\Scripts\python.exe -m pytest tests\ -q
 ```
 
-**941 tests** collected (2026-11-30: all but the known failures below pass; 2 known failures —
+**1,167 tests** collected (2026-12-03; 2 known failures, 2 `test_e2e_pipeline.py` errors, the rest pass) — previously 941 (2026-11-30: all but the known failures below pass; 2 known failures —
 `test_market_intelligence::test_competency_gap_classification_and_apply_upgrades`
 and `test_posting_capture::...::test_single_dead_verdict_does_not_retire_on_first_strike`,
 both failing before the 2026-11-30 changes too — plus the 2 `test_e2e_pipeline.py` errors below).
@@ -2060,7 +2183,7 @@ The table lists the main suites:
 | `test_claim_grounding.py` | 33 | Full-profile assembly, ungrounded credentials, acronym re-expansion, false-positive avoidance, end-to-end gate |
 | `test_profile_change.py` | 14 | Stale marking, debounce, no-concurrency, endpoint hooks, document skill categorisation |
 | `test_source_qualification.py` | 32 | Yield-not-appearance, stale-label bug, inactive rows lose `qualified`, manual bucket never crawled, two strikes, diagnosis mapping, country-agnostic sweep, duplicate rows, one HTTP identity |
-| `test_storage_junk_filter.py` | 27 | Whole-token junk rules; career words and /home/ never junk; structured sources skip the scraper heuristic; posting markers in DE/FR/EN; the storage path itself |
+| `test_storage_junk_filter.py` | 28 | Whole-token junk rules; career words and /home/ never junk; structured sources skip the scraper heuristic; posting markers in DE/FR/EN; the storage path itself |
 | `test_listing_links.py` | 11 | Postings are the repeated link shape: filters, actions, articles, home pages, button labels, description links; structure first with the keyword pass kept |
 | `test_source_rediscovery.py` | 46 | Propose-never-rewrite, candidate ranking, link counting, dedup, sweep scope |
 | `test_job_liveness.py` | 53 | Closure tiers 0-4, two-strike retirement, UNKNOWN never means dead |
@@ -2090,7 +2213,9 @@ The table lists the main suites:
 | `test_letter_language.py` | 8 | Letter salutation, labels and date in the letter's language; DSGVO grounded by GDPR, revDSG not; orchestrator run state outside run() |
 | `test_confirmation_window.py` | 2 | Confirmation e-mails only inside the run's time window, matched to the employer |
 | `test_portal_capture.py` | 7 | jobs.ch paged until caught up; lookalike boards not routed to the jobs.ch API; a slow paged capture keeps what it read |
-| `test_job_store.py` | 18 | One creation site; refinement at storage; teasers queued for capture; the gate for every caller; never a teaser over a body; fast lane and LinkedIn use the store; no full text → not matched or shown; job-room text from the API; age never closes a job; market corpus keeps recently closed real jobs; fresh first in My Matches; incomplete retirement; purge off by default and never an applied job |
+| `test_job_store.py` | 19 | No write lock held while scoring or refining; one creation site; refinement at storage; teasers queued for capture; the gate for every caller; never a teaser over a body; fast lane and LinkedIn use the store; no full text → not matched or shown; job-room text from the API; age never closes a job; market corpus keeps recently closed real jobs; fresh first in My Matches; incomplete retirement; purge off by default and never an applied job |
+| `test_posting_text.py` | 14 | D7: extracts, teasers, navigation and bot checks are not bodies; short genuine postings are; no role phrase never holds; UTF-8 without charset; summary loses to the page; better text only; stale clean copy dropped; captured once, held first; job-room extracts not stored |
+| `test_portal_reader.py` | 33 | List and menu told apart; nested fields and split texts; page size, rewind, offset names; own organisation only; fullest list wins; refusal respected and public-portal fallback; learned on evidence, not too soon; web components; sitemap keeps known postings listed |
 | `test_job_sections.py` | 10 | D8: company/offer text out of role text in DE/EN/FR; flattened headings; lower-case words are not headings; employer section ends at a role sentence; half-cap; title sentence kept; escaped markdown; scoring reads role text |
 | `test_career_sites.py` | 26 | Country not city; foreign named country excludes; Workday empty-board fallback; SF feed market filter; bad SmartRecruiters URL is not a zero; locale dedupe; local-site rule; category pages; recruiter never the employer; scraper still runs on nothing |
 

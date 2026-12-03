@@ -66,7 +66,7 @@ from app.services.job_liveness import (
 
 logger = logging.getLogger(__name__)
 
-from app.services.http_identity import browser_headers
+from app.services.http_identity import browser_headers, response_text
 
 # Confidence in a posting's age.
 DATE_EXACT = "exact"          # the source told us when it was published
@@ -179,7 +179,7 @@ class PostingCaptureService:
 
         out.fetched = True
         out.http_status = resp.status_code
-        html = resp.text or ""
+        html = response_text(resp)
 
         # Closure verdict — the liveness module's rules, not a second copy.
         verdict = self._liveness.verdict_from_response(
@@ -197,26 +197,19 @@ class PostingCaptureService:
         return out
 
     def _fill_content(self, out: CapturedPosting, html: str) -> None:
-        """Structured data first, readable body text as the fallback."""
+        """Structured data, or the page text when that is only a summary."""
+        from app.services.posting_text import best_body
         parsed = self._enrichment._from_jsonld(html)
 
         out.company = parsed.company
         out.location = parsed.location
         out.posted_at = parsed.posted_at
 
-        if parsed.description and len(parsed.description) > 120:
-            out.description = parsed.description
-            out.content_source = "jsonld"
-            return
-
         text = self._enrichment._readable_text(html)
-        if text and len(text) > 120:
-            out.description = text[:MAX_DESCRIPTION_CHARS]
-            out.content_source = "text"
-        elif parsed.description:
-            # Short, but better than a search snippet.
-            out.description = parsed.description
-            out.content_source = "jsonld"
+        body = best_body(parsed.description, text)
+        if body:
+            out.content_source = "jsonld" if body == (parsed.description or "").strip() else "text"
+            out.description = body[:MAX_DESCRIPTION_CHARS]
 
     # ── Batch ────────────────────────────────────────────────────────────────
 

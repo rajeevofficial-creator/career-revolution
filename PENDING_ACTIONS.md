@@ -14,6 +14,21 @@ Last updated: **2026-11-26** (twenty-second pass — end-to-end security and mul
 
 ---
 
+## Source reliability plan (agreed direction pending, 2026-12-03)
+
+Portal reader live (CLAUDE.md §5 "The portal reader"). Remaining, in order:
+
+| ID | Item | Consequence if left |
+|---|---|---|
+| SR1 | Scheduled open-check of every live job, oldest evidence first | 1,200 live jobs without evidence for 7 days |
+| SR2 | One identity per job across sources (title + employer + city), repost detection | ~9% of new jobs stored twice |
+| SR3 | Daily scorecard with pass marks (core runs, confirmed open, duplicates, reason per broken source) | "Robust" stays an opinion |
+| SR4 | Propose employers seen in portal ads that have no source | New sources found by hand only |
+| SR5 | Correct or retire rows that cannot work (moved, unreachable, refused, no listing) | Silent rows hide real breakage |
+| SR6 | Correct addresses for Swissquote, Avaloq, SGS; retire 126 (31 works) | Those employers come from portals only |
+
+---
+
 ## Next up — recommended order
 
 Ranked by impact on the user's actual outcome, not by effort.
@@ -344,7 +359,7 @@ job finder deciding what the user sees.
 | D3 | Normalise city variants at write time — "Zürich"/"Zurich" are stored separately and search compensates with an explicit variant list. | Filter logic accumulates spelling special cases |
 | D4 | ~190 live jobs still have employer "Unknown"; ~15% still have no real body text. | A slice of the catalogue stays unscoreable |
 | D5 | Only **640 of 1,919** live jobs have a real `posted_at` (33%). Many sites, LinkedIn especially, hide `datePosted` from unauthenticated fetches. Investigate per-source date extraction. | Two thirds of ages are `estimated`, capping how precise the 7-day model can be |
-| D7 | **"Full description" is a length test (`MIN_DESCRIPTION_CHARS` = 300) — weak, revisit** (raised by the user 2026-12-02). Length cannot tell a posting from 300 characters of company intro, cookie text or a benefits block, and can reject a genuinely short posting. Replace with a content test: the text must contain the role's own substance — tasks and/or requirements (multilingual section evidence, e.g. "Ihre Aufgaben", "Votre profil", "Requirements"), measured over the whole catalogue before it ships. **Measured 2026-12-02 (21,906 live), not built:** 1,554 job-room rows hold 300-399 character extracts from the old keyword search; they pass the length test, so capture skipped them (1 of 1,554 was ever captured). Re-capture them first. "No role evidence" must not reject on its own: 3,205 postings of 300+ characters have none by today's headings/sentences and many are real. Absence should trigger a re-capture; only positive evidence (fragment, page shell, error page) should hold a job back. | Jobs with long but role-free text pass as complete and get scored; short real postings are hidden |
+| D7 | ~~"Full description" is a length test~~ **Done 2026-12-02.** Evidence verdict in `posting_text.py`, stored in `text_defect` (CLAUDE.md §5). 1,549 job-room extracts re-captured (1,542 gained their text, 194 found withdrawn); 2,620 short postings re-captured with the corrected capture (879 improved, 153 closed on evidence); 1,118 garbled texts repaired. Live 21,590, of which 20,582 have their own text; My Matches 1,361 → 1,444 (92 entered, 9 left, 0 eligibility changes). **Open:** jobs.coop.ch (479 held) and jobs.geberit.com (20) publish no readable text in the page — find where Coop keeps it, read Geberit through its builder API; company.sbb.ch information pages are stored as jobs; 1,367 live postings show no recognised role phrase (matched, mostly real). | Held Coop/Geberit jobs retire as `no_description` after 3 days |
 | D8 | ~~Role text and company text are not separated~~ **Done 2026-12-02.** `company` and `offer` zones (multilingual headings as data, recognised in flattened text), sentence-level classification of untitled text, three guards (employer section ends at the first role sentence; employer text capped at half a posting; a sentence naming the job title stays). Scoring reads `role_text()`. Measured over 20,203 jobs: 6.1% of characters are employer text, 901 scores lower, 0 eligibility changes. Open: the company text is not yet fed to the company profile or the cover letter. | — |
 | D9 | **Location scoring reads the body text, by accident of layout** (measured 2026-12-02). The scorer gives 15 points when the profile's desired location occurs in the posting text; with D8 the contact block no longer counts, so a job whose only address was its recruiter's contact (IT-Businesspartner HR, 59 → 40) loses them. Reading the job's location fields instead was tried and rejected: for a country-level target ("Switzerland") every job in a per-country catalogue qualifies — 14,273 scores rose, My Matches went 1,424 → 2,322 with unrelated roles (electricians, a postdoc) — and many stored locations are the crawl-country fallback (D2), not evidence. Fix: score location only at city/region granularity from structured fields once D2 is fixed; a target the whole catalogue satisfies scores neutral. **Root cause of much of D2, measured 2026-12-02:** `_detect_location` matches foreign places as substrings, and "usa" is inside "Zusammenarbeit": 1,565 of 1,674 live jobs labelled "International" match only that way. Fix with whole tokens, then re-derive. For a country-level target 2,085 of 19,669 eligible jobs get location points by wording; approximate My Matches: 1,360 today, 876 if location is neutral at 0 points, 4,456 if every job gets 15. Order is the same in the last two; the choice also sets the floor. | Location points reward wording, not place |
 | D6 | **Unretrieved Playwright futures.** Capture logs `asyncio: Future exception was never retrieved / TargetClosedError` several times per crawl — browser teardown races task cancellation. | Real Playwright failures are indistinguishable from this noise |

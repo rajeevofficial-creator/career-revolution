@@ -188,6 +188,43 @@ class IngestionService:
         if portal == "job-room":
             return await self._ingest_job_room(location_filter, keyword)
 
+        # Tier 1b — what we learned about this source (portal_recipes). A working
+        # recipe is replayed; a site that refuses automated access is left alone;
+        # an employer we cannot read is captured from the market's public portal.
+        from app.services import portal_recipes
+        from app.services.country_resolver import normalize_country
+        market = normalize_country(location_filter or "Switzerland")
+        loop = asyncio.get_event_loop()
+        recipe = portal_recipes.load(source_id)
+        fallback: List[SearchResult] = []
+        if recipe and market:
+            if recipe["status"] == portal_recipes.reader.WORKING:
+                from app.services.career_sites import employer_from_source_name
+                hint = employer_from_source_name(source_name) if source_role == "employer" else None
+                found = await loop.run_in_executor(None, lambda: portal_recipes.replay_source(
+                    source_id, recipe["spec"], source_url, market, hint))
+                if found:
+                    return found
+            elif source_role == "employer":
+                fallback = await loop.run_in_executor(
+                    None, lambda: portal_recipes.fallback_for(source_name, market))
+            # A moved address leads to someone else's site: what it lists is not this source's.
+            if recipe["status"] in (portal_recipes.reader.REFUSED, portal_recipes.reader.MOVED):
+                return fallback
+        own = await self._ingest_with_built_in_readers(
+            source_name, source_url, source_type, location_filter, max_pages, source_role, source_id)
+        if source_role == "employer":
+            foreign = portal_recipes.reader.another_boards_postings(source_name, [x.url for x in own])
+            if foreign:
+                logger.warning(f"[ingest] {source_name}: {len(foreign)} postings of other companies dropped - "
+                               f"{source_url} is a platform's directory, not this employer's board")
+                own = [x for x in own if x.url not in foreign]
+        return own + fallback
+
+    async def _ingest_with_built_in_readers(
+        self, source_name: str, source_url: str, source_type: str, location_filter: str,
+        max_pages: int, source_role: Optional[str], source_id: Optional[int],
+    ) -> List[SearchResult]:
         # Tier 2 — ATS Public APIs (structured, no scraping needed)
         ats = self._detect_ats(source_url)
         if ats and ats["type"] != "workday":
@@ -246,7 +283,7 @@ class IngestionService:
         `keywords` is a list of dynamic target keywords (e.g. ["IT Director", "Digital Transformation"])
         """
         semaphore = asyncio.Semaphore(max_concurrent)
-        PER_SOURCE_TIMEOUT = 60  # seconds — prevents any one source hanging the whole pipeline
+        PER_SOURCE_TIMEOUT = 110  # seconds (a recipe replay and its postings: 2 x REPLAY_BUDGET_S) — prevents any one source hanging the whole pipeline
         # A paged portal stops itself at PAGED_SOURCE_BUDGET_S and returns what
         # it read; cancelling it from outside DISCARDS everything collected.
         # Measured 2026-12-01: jobs.ch hit the 60 s limit on page ~30 and the
@@ -480,7 +517,11 @@ class IngestionService:
                     snippet=f"{place} · SECO/RAV Official Portal",
                     source="api_job-room.ch",
                     location=place,
-                    description=_clean_api_description(desc_raw),
+                    # A keyword search returns ~300-character extracts with the hit
+                    # marked <em>…</em>, not the body. An extract is a snippet
+                    # (invariant 8): stored as text, 1,554 of them passed the
+                    # length test and were never captured (2026-12-02).
+                    description=None if "<em>" in desc_raw else _clean_api_description(desc_raw),
                     posted_at=pub_date,
                 ))
             return out
@@ -728,14 +769,14 @@ class IngestionService:
         return all_results
 
     async def _fetch_html_requests(self, url: str) -> str:
-        from app.services.http_identity import browser_headers
+        from app.services.http_identity import browser_headers, response_text
         headers = browser_headers()
         try:
             loop = asyncio.get_event_loop()
             resp = await loop.run_in_executor(
                 None, lambda: requests.get(url, headers=headers, timeout=15, allow_redirects=True)
             )
-            return resp.text if resp.status_code == 200 else ""
+            return response_text(resp) if resp.status_code == 200 else ""
         except Exception as e:
             logger.debug(f"requests failed for {url}: {e}")
             return ""

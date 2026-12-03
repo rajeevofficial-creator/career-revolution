@@ -681,3 +681,21 @@ def _no_real_career_site_capture(monkeypatch, request):
         return
     import app.services.career_sites as cs
     monkeypatch.setattr(cs, "capture_career_site", lambda *a, **k: cs.CaptureReport(stop_reason="sealed"))
+
+
+@pytest.fixture(autouse=True)
+def _no_real_portal_reader(monkeypatch, request):
+    """portal_reader opens browsers and calls jobs.ch, and portal_recipes opens its
+    own SessionLocal (the real DB). Sealed; tests marked `real_portal_reader`
+    drive them against local pages and the test session."""
+    if request.node.get_closest_marker("real_portal_reader"):
+        return
+    import app.services.portal_reader as pr
+    import app.services.portal_recipes as rec
+
+    def _no_browser():
+        raise RuntimeError("portal_reader.browser is sealed in tests")
+    monkeypatch.setattr(pr, "browser", _no_browser)
+    monkeypatch.setattr(pr, "consolidator_fallback", lambda *a, **k: [])
+    monkeypatch.setattr(rec, "load", lambda source_id: None)
+    monkeypatch.setattr(rec, "learn_due_now", lambda *a, **k: {"sealed": True})

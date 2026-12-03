@@ -24,8 +24,12 @@ from agents.job_search_agent.job_finder_agent import JobFinderAgent
 # ═══════════════════════════════════════════════════════════════════════════
 
 
-#: A matchable posting carries its full text (MIN_DESCRIPTION_CHARS).
-FULL_BODY = "Posting body for the alignment tests. " * 12
+#: A matchable posting carries its own body (posting_text.text_defect).
+FULL_BODY = (
+    "The office in Basel needs a colleague for its daily work. The team handles invoices, orders and "
+    "letters, and keeps the archive in order. A calm manner and tidy notes matter here. The week has "
+    "four days, the desk stands by a window, and lunch happens in a shared kitchen on the second floor. "
+    "Newcomers get a mentor during spring.")
 
 class TestCountryResolution:
     """
@@ -289,7 +293,7 @@ class TestSearchFilters:
                 application_url=f"https://example.com/{title.replace(' ', '-')}",
                 job_type=jt, work_mode=wm, experience_level=el,
                 # Full posting text: a job without it is held back from search.
-                description="Posting body for the filter tests. " * 12,
+                description=FULL_BODY,
                 is_live=True,
                 first_seen_at=datetime.utcnow(),
             )

@@ -14,8 +14,8 @@ arrive with text skipped it.
 
 What a stored job must have before anything matches it:
   * a title and URL that pass `refusal_reason()` (the storage gate),
-  * its full posting text — `MIN_DESCRIPTION_CHARS`. Shorter, it is queued for
-    detail capture and held back from matching and display until it has one.
+  * its own posting body — `posting_text.text_defect()`. Without one it is queued
+    for detail capture and held back from matching and display until it has it.
 Everything else (city, workload, contract, work mode, salary) is good to have:
 refined when the text states it, never required.
 """
@@ -27,15 +27,30 @@ from typing import Any, Dict, Iterable, List, Optional
 
 from sqlalchemy.orm import Session
 
-from app.config import MIN_DESCRIPTION_CHARS
 from app.models.database import JobOpportunity
+from app.services.posting_text import NO_ROLE, is_held, lacks_body, text_defect
 
 logger = logging.getLogger(__name__)
 
 
-def has_full_description(text: Optional[str]) -> bool:
-    """True when `text` is a posting body, not a teaser or a fragment."""
-    return len((text or "").strip()) >= MIN_DESCRIPTION_CHARS
+def has_full_description(text: Optional[str], title: Optional[str] = None) -> bool:
+    """True when `text` is a posting body, not a teaser, fragment or error page."""
+    return not is_held(text_defect(text, title))
+
+
+def is_better_text(new: Optional[str], old: Optional[str], title: Optional[str] = None) -> bool:
+    """Whether `new` should replace the stored text: a body replaces a non-body
+    whatever their lengths (a garbled copy is longer than the clean one), and text
+    about the role beats text without any; between two of a kind the longer wins."""
+    if not new:
+        return False
+    def rank(text):
+        defect = text_defect(text, title)
+        return 2 if defect is None else 1 if defect == NO_ROLE else 0
+    new_rank, old_rank = rank(new), rank(old)
+    if new_rank != old_rank:
+        return new_rank > old_rank
+    return len(new) > len(old or "")
 
 
 @dataclass
@@ -68,7 +83,7 @@ def refine_stored(job: JobOpportunity, country: Optional[str] = None) -> bool:
     from app.services.job_structure import extract_salary
 
     text = job.description or ""
-    if not has_full_description(text):
+    if not has_full_description(text, job.title):
         return False
     meta = JobFinderAgent.__new__(JobFinderAgent)._detect_job_metadata(job.title or "", text)
     for f in ("job_type", "work_mode", "experience_level"):
@@ -117,6 +132,8 @@ def store_postings(db: Session, results: Iterable[Any], *, country: Optional[str
                 JobOpportunity.application_url.in_(urls[i:i + 500])).all():
             existing_by_url[j.application_url] = j
 
+    new_jobs: List[JobOpportunity] = []
+    unread: List[JobOpportunity] = []
     for url, c in unique.items():
         title = clean_job_title(getattr(c, "title", "") or "")
         company = (getattr(c, "company", None) or "").strip()
@@ -151,10 +168,8 @@ def store_postings(db: Session, results: Iterable[Any], *, country: Optional[str
                 posted_at=posted, date_confidence=DATE_EXACT if posted else DATE_ESTIMATED,
                 is_live=True, is_verified=False, first_seen_at=now, last_seen_at=now,
             )
-            db.add(job)
-            db.flush()
             existing_by_url[url] = job
-            report.new_ids.append(job.id)
+            new_jobs.append(job)
             gained_text = bool(desc)
         else:
             curr = (job.location or "").strip().lower()
@@ -167,7 +182,7 @@ def store_postings(db: Session, results: Iterable[Any], *, country: Optional[str
             if revive_reappeared_job(job):
                 report.revived += 1
             # Only ever upgrade the text — never a captured body to a teaser.
-            if desc and len(desc) > len(job.description or ""):
+            if is_better_text(desc, job.description, title):
                 job.description = desc
                 gained_text = True
             if posted and (job.posted_at is None or job.date_confidence != DATE_EXACT):
@@ -176,26 +191,32 @@ def store_postings(db: Session, results: Iterable[Any], *, country: Optional[str
                 job.date_confidence = DATE_EXACT if job.posted_at else DATE_ESTIMATED
             report.updated += 1
 
-        if has_full_description(job.description):
+        if has_full_description(job.description, job.title):
             if gained_text or job.refined_at is None:
                 if refine_stored(job, country):
                     report.refined += 1
         elif job.is_live and job.enriched_at is None:
-            report.needs_capture.append(job.id)
+            unread.append(job)
 
+    # Written in one go: a flush per row held the write lock through the refinement
+    # of every following row, and the other process gave up after 30 seconds.
+    db.add_all(new_jobs)
+    db.flush()
+    report.new_ids += [j.id for j in new_jobs]
+    report.needs_capture += [j.id for j in unread]
     db.commit()
     logger.info(f"[job_store] {report.as_dict()}")
     return report
 
 
 def incomplete_job_ids(db: Session, limit: int = 2000) -> List[int]:
-    """Live jobs still without full text whose capture was never attempted,
-    whichever path stored them — so every path converges on a complete job."""
-    from sqlalchemy import func, or_
+    """Live jobs whose text is not a posting body, or shows nothing about the
+    role, and whose capture was never attempted — whichever path stored them, so
+    every path converges on a complete job. Held jobs first."""
+    from sqlalchemy import case, or_
     rows = (db.query(JobOpportunity.id)
             .filter(JobOpportunity.is_live == True,
                     JobOpportunity.enriched_at.is_(None),
-                    or_(JobOpportunity.description.is_(None),
-                        func.length(JobOpportunity.description) < MIN_DESCRIPTION_CHARS))
-            .order_by(JobOpportunity.id.desc()).limit(limit).all())
+                    or_(lacks_body(), JobOpportunity.text_defect == NO_ROLE))
+            .order_by(case((lacks_body(), 0), else_=1), JobOpportunity.id.desc()).limit(limit).all())
     return [r[0] for r in rows]

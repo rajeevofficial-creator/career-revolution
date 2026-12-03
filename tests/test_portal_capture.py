@@ -108,8 +108,9 @@ def test_the_run_timeout_leaves_room_for_the_paged_budget(monkeypatch):
         return []
     monkeypatch.setattr(ing.asyncio, "wait_for", fake_wait_for)
     from app.config import PAGED_SOURCE_BUDGET_S
+    from app.services.portal_reader import REPLAY_BUDGET_S
     srcs = [{"name": "Jobs.ch", "url": "https://www.jobs.ch/en/vacancies/"},
             {"name": "ITJobs", "url": "https://www.itjobs.ch/jobs/"}]
     asyncio.run(ing.IngestionService().ingest_all_sources(srcs))
     assert seen["https://www.jobs.ch/en/vacancies/"] > PAGED_SOURCE_BUDGET_S
-    assert seen["https://www.itjobs.ch/jobs/"] == 60
+    assert 2 * REPLAY_BUDGET_S < seen["https://www.itjobs.ch/jobs/"] < PAGED_SOURCE_BUDGET_S

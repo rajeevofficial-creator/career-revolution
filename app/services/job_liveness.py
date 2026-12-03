@@ -159,7 +159,7 @@ CLOSURE_PHRASES = [
     "posizione chiusa",
 ]
 
-from app.services.http_identity import browser_headers
+from app.services.http_identity import browser_headers, response_text
 
 
 class JobLivenessService:
@@ -268,7 +268,7 @@ class JobLivenessService:
             )
 
         return self.verdict_from_response(
-            url, resp.status_code, resp.url or "", resp.text or ""
+            url, resp.status_code, resp.url or "", response_text(resp)
         )
 
     def verdict_from_response(

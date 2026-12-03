@@ -28,9 +28,11 @@ from typing import Any, Dict, List, Optional
 import requests
 from bs4 import BeautifulSoup
 
+from app.config import MIN_DESCRIPTION_CHARS
+
 logger = logging.getLogger(__name__)
 
-from app.services.http_identity import browser_headers
+from app.services.http_identity import browser_headers, response_text
 
 MAX_DESCRIPTION_CHARS = 20000
 
@@ -67,15 +69,16 @@ class JobEnrichmentService:
         if resp.status_code != 200 or not resp.text:
             return EnrichedJob()
 
-        html = resp.text
+        html = response_text(resp)
 
         # Preferred: structured data. Authoritative and cheap.
         enriched = self._from_jsonld(html)
-        if enriched.has_content:
+        text = self._readable_text(html)
+        from app.services.posting_text import best_body
+        if enriched.has_content and best_body(enriched.description, text) == enriched.description.strip():
             return enriched
 
-        # Fallback: readable body text.
-        text = self._readable_text(html)
+        # The page text: no structured data, or only a summary in it.
         if text and len(text) > 120:
             return EnrichedJob(
                 description=text[:MAX_DESCRIPTION_CHARS],
@@ -184,12 +187,21 @@ class JobEnrichmentService:
                          "noscript", "form", "aside"]):
             tag.decompose()
 
-        # Prefer a main/article container when the page offers one.
-        container = (soup.find("main") or soup.find("article")
-                     or soup.find(attrs={"class": re.compile(r"job|vacancy|posting", re.I)})
-                     or soup.body or soup)
-        text = container.get_text(" ")
-        return re.sub(r"\s+", " ", text).strip()
+        def text_of(node) -> str:
+            return re.sub(r"\s+", " ", node.get_text(" ")).strip()
+
+        # Prefer a main/article container when the page offers one — and when it
+        # holds the posting. The first such box is often a title or a ticker:
+        # akros.ch's was 29 characters and yellowshark.com's "JOB-TICKER", so
+        # every posting there was stored without text (2026-12-03).
+        first = (soup.find("main") or soup.find("article")
+                 or soup.find(attrs={"class": re.compile(r"job|vacancy|posting", re.I)}))
+        text = text_of(first) if first else ""
+        if len(text) >= MIN_DESCRIPTION_CHARS:
+            return text
+        boxes = soup.find_all(["main", "article"])
+        largest = max((text_of(b) for b in boxes), key=len, default="")
+        return largest if len(largest) >= MIN_DESCRIPTION_CHARS else text_of(soup.body or soup)
 
     # ── Batch ────────────────────────────────────────────────────────────────
 

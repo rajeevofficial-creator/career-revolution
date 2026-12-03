@@ -29,9 +29,13 @@ def _source(db, name="S", url="https://s.test/jobs", country="Switzerland",
     return s
 
 
+#: Yield counts only postings with their own text.
+BODY = "Your responsibilities: you lead the IT department and its budget. Your profile: you have a degree and several years of experience. " * 4
+
+
 def _job(db, source, days_ago=1, url=None):
     o = JobOpportunity(
-        source_id=source.id, title="IT Director", company="X",
+        source_id=source.id, title="IT Director", company="X", description=BODY,
         application_url=url or f"https://s.test/job/{datetime.utcnow().timestamp()}",
         is_live=True,
         first_seen_at=datetime.utcnow() - timedelta(days=days_ago),

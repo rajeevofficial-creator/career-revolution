@@ -32,8 +32,9 @@ from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Query, Session
 
 from app.config import (CLOSED_JOB_RETENTION_DAYS, INCOMPLETE_GRACE_DAYS,
-                        JOB_PURGE_ENABLED, MARKET_CORPUS_DAYS, MIN_DESCRIPTION_CHARS)
+                        JOB_PURGE_ENABLED, MARKET_CORPUS_DAYS)
 from app.models.database import JobApplication, JobMatch, JobOpportunity
+from app.services.posting_text import has_body, lacks_body
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,7 @@ def market_corpus(db: Session, now: Optional[datetime] = None) -> Query:
     real_closure = and_(*[~func.coalesce(JobOpportunity.closed_reason, "").like(f"{r}%")
                           for r in NOT_A_JOB_REASONS])
     return db.query(JobOpportunity).filter(
-        func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS,
+        has_body(),
         or_(JobOpportunity.is_live == True,
             and_(func.coalesce(JobOpportunity.closed_at, JobOpportunity.last_seen_at) >= since,
                  real_closure)),
@@ -78,8 +79,7 @@ def retire_incomplete(db: Session, now: Optional[datetime] = None, apply: bool =
     q = db.query(JobOpportunity).filter(
         JobOpportunity.is_live == True,
         JobOpportunity.enriched_at < now - timedelta(days=INCOMPLETE_GRACE_DAYS),
-        or_(JobOpportunity.description.is_(None),
-            func.length(JobOpportunity.description) < MIN_DESCRIPTION_CHARS),
+        lacks_body(),
         ~JobOpportunity.id.in_(_applied_job_ids(db)),
     )
     n = q.count()

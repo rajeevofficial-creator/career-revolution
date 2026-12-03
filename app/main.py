@@ -53,7 +53,8 @@ from app.services import upload_validation
 from app.services.profile import ProfileService
 from app.services.password_reset import PasswordResetService
 from app.services.job_refinement import ASSUMED as REFINE_ASSUMED
-from app.config import ALIGNMENT_SCORE_FLOOR, MIN_DESCRIPTION_CHARS, FRESH_JOB_DAYS
+from app.config import ALIGNMENT_SCORE_FLOOR, FRESH_JOB_DAYS
+from app.services.posting_text import has_body, lacks_body
 from app.services.country_resolver import (
     SUPPORTED_COUNTRIES,
     ISO_CODES,
@@ -3518,7 +3519,7 @@ async def search_jobs(
             JobMatch.job_opportunity_id == JobOpportunity.id
         ).filter(
             JobOpportunity.is_live == True,
-            func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS,
+            has_body(),
             JobMatch.user_id == current_user.id,
             or_(JobMatch.is_eligible == True, JobMatch.is_eligible.is_(None)),
             JobMatch.alignment_score.isnot(None),
@@ -3532,7 +3533,7 @@ async def search_jobs(
             JobOpportunity.is_live == True,
             # A job without its full text is held back until capture completes
             # it (job_store); it is not a job the user can judge or apply to.
-            func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS,
+            has_body(),
         )
         
     # Apply Source-Level Country Filter (Scalability Fix)
@@ -3872,8 +3873,7 @@ async def search_jobs(
         # a short list is explained, not a mystery (§0.2 rule 7).
         "awaiting_full_text": db.query(func.count(JobOpportunity.id)).filter(
             JobOpportunity.is_live == True,
-            or_(JobOpportunity.description.is_(None),
-                func.length(JobOpportunity.description) < MIN_DESCRIPTION_CHARS)).scalar() or 0,
+            lacks_body()).scalar() or 0,
     }
 
 # NOTE: a second POST /jobs/score handler (`trigger_job_scoring`) previously

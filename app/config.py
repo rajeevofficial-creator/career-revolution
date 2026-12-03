@@ -135,11 +135,10 @@ ALIGNMENT_SCORE_FLOOR = int(
 
 # ── What counts as a job, and how long we keep it ────────────────────────────
 #
-# A posting without its full text cannot be matched to a profile, and a real
-# employer publishes one: a stored job with only a teaser is either a fragment
-# (job-room's old highlighted search returned 200-character extracts) or not a
-# posting at all. Below this many characters a job is held back — captured once,
-# never matched or shown — and retired if capture cannot complete it.
+# A posting without its own text cannot be matched to a profile. Whether the
+# stored text IS the posting is decided on evidence by posting_text.text_defect();
+# this length only sets how long a text must be to be accepted when nothing in it
+# is recognisably about the role.
 MIN_DESCRIPTION_CHARS = int(os.getenv("MIN_DESCRIPTION_CHARS", "300"))
 
 #: Days a job may stay without a full description after its capture was tried.

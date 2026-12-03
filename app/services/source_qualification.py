@@ -46,6 +46,7 @@ from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional
 
 import requests
+from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from app.models.database import JobOpportunity, JobSource
@@ -76,7 +77,7 @@ DIAG_DUPLICATE = "duplicate"
 _SHARED_PLATFORM_DOMAINS = (
     "myworkdayjobs.com", "smartrecruiters.com", "successfactors.com", "successfactors.eu",
     "greenhouse.io", "lever.co", "recruitee.com", "personio.de", "personio.com",
-    "teamtailor.com", "workable.com", "refline.ch", "umantis.com", "join.com",
+    "teamtailor.com", "workable.com", "refline.ch", "umantis.com", "join.com", "oraclecloud.com",
 )
 _TWO_LEVEL_SUFFIXES = ("co.uk", "com.au", "co.jp", "com.sg", "co.in", "com.br")
 
@@ -193,10 +194,16 @@ def compute_yield(db: Session, source_id: int,
     """
     cutoff = datetime.utcnow() - timedelta(days=window_days)
 
+    # A job counts when it has its own posting text and was not closed as "never
+    # a job". Menus and bot checks made 15 sources read as qualified (Indeed,
+    # Robert Walters, StepStone, Spencer Stuart — measured 2026-12-03).
+    from app.services.job_retention import NOT_A_JOB_REASONS
+    from app.services.posting_text import has_body
     recent = (
         db.query(JobOpportunity)
         .filter(JobOpportunity.source_id == source_id,
-                JobOpportunity.last_seen_at >= cutoff)
+                JobOpportunity.last_seen_at >= cutoff, has_body(),
+                *[~func.coalesce(JobOpportunity.closed_reason, "").like(f"{r}%") for r in NOT_A_JOB_REASONS])
         .count()
     )
     ever = db.query(JobOpportunity).filter(

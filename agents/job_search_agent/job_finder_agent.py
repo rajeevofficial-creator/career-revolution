@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 
 from app.models.database import JobOpportunity, JobSource, User, UserProfile, JobMatch
 from app.services.llm_analysis import LLMAnalysisService
-from app.services.job_liveness import JobLivenessService, UNKNOWN as LIVENESS_UNKNOWN
+from app.services.job_liveness import DEAD as LIVENESS_DEAD, JobLivenessService, UNKNOWN as LIVENESS_UNKNOWN
 from app.services.job_retirement import (
     confirm_and_retire_suspects,
     revive_reappeared_job,
@@ -291,7 +291,10 @@ def refusal_reason(title: str, url: str, source: Optional[str],
     if t_clean in GENERIC_SECTION_TITLES:
         return "section_header"
     title_words = [w for w in t_lower.split() if len(w) > 1]
-    if len(title_words) < 2 and t_lower not in JOB_NOUNS:
+    # German compounds are whole titles ("Geschäftsführer:in", "Lagerist:in"): one word is
+    # doubtful only as a scraped link's text. 437 postings a run were refused by it.
+    if (len(title_words) < 2 and t_lower not in JOB_NOUNS and not is_structured_source(source)
+            and not POSTING_TITLE_MARKERS.search(title or "")):
         return "one_word_title"
     if not is_structured_source(source) and not POSTING_TITLE_MARKERS.search(title or ""):
         words = [w for w in t_lower.split() if len(w) > 2]
@@ -388,8 +391,12 @@ class JobFinderAgent:
             )
         )
         if productive_only:
+            # A source with a working portal recipe is read too: its old "unproductive"
+            # label describes the readers it had before it was learned.
+            from app.models.database import PortalRecipe
+            learned = self.db.query(PortalRecipe.source_id).filter(PortalRecipe.status == "working")
             sources_query = sources_query.filter(
-                JobSource.maturity_level.in_(["qualified", "validated", "new"])
+                JobSource.maturity_level.in_(["qualified", "validated", "new"]) | JobSource.id.in_(learned)
             )
         if country:
             sources_query = sources_query.filter(JobSource.country == country)
@@ -477,6 +484,16 @@ class JobFinderAgent:
             )
             sweep_stats["retired"] = sweep_stats["confirmation"].get("retired", 0)
 
+        # Learn how to read the sources the readers did not serve (a few per run,
+        # in browsers, off this loop); the next run replays what was learned.
+        learning_stats = {}
+        if capture_details:
+            from app.services import portal_recipes
+            if task:
+                task.progress(0, "Learning how to read silent sources…")
+            learning_stats = await asyncio.get_event_loop().run_in_executor(
+                None, lambda: portal_recipes.learn_due_now(country))
+
         # Retention (job_retention): aged-out and still-incomplete jobs retire;
         # long-closed rows are deleted only when the operator enabled the purge.
         from app.services import job_retention
@@ -498,6 +515,7 @@ class JobFinderAgent:
             "capture": capture_stats,
             "retirement": sweep_stats,
             "retention": retention_stats,
+            "learning": learning_stats,
         }
 
     # -------------------------------------------------------------------------
@@ -524,6 +542,7 @@ class JobFinderAgent:
         from app.services.job_refinement import apply_refinement, refine
         from app.services.job_structure import extract_salary
         from app.services.posting_capture import PostingCaptureService
+        from app.services.job_store import is_better_text
 
         jobs = (
             self.db.query(JobOpportunity)
@@ -554,8 +573,29 @@ class JobFinderAgent:
             urls, max_concurrent=max_concurrent, on_progress=_progress
         )
 
+        # Second try in a browser for pages whose text is built by script or web
+        # components (Geberit): only those that answered and are not closed.
+        from app.services.portal_reader import render_texts
+        from app.services.posting_text import is_held, text_defect
+        # A site whose recipe says its text needs a browser may refuse the plain request
+        # and serve the browser that names itself headless (PSI, K2).
+        from app.services.portal_recipes import rendered_sources
+        by_browser = rendered_sources(self.db)
+        retry = [u for u, r in captured.items()
+                 if ((r.fetched and r.http_status == 200) or by_url[u].source_id in by_browser)
+                 and r.accepting != LIVENESS_DEAD and is_held(text_defect(r.description, by_url[u].title))
+                 and is_held(by_url[u].text_defect or text_defect(by_url[u].description, by_url[u].title))]
+        rendered = await asyncio.get_event_loop().run_in_executor(
+            None, lambda: render_texts(retry, titles={u: by_url[u].title for u in retry})) if retry else {}
+        for u, text in rendered.items():
+            if text:
+                captured[u].description = text
+        not_reached = set(retry) - set(rendered)     # no time left: the next run tries them
+
         stats = {
             "attempted": len(urls),
+            "rendered": sum(bool(t) for t in rendered.values()),
+            "render_queued": len(not_reached),
             "described": 0,
             "dates_found": 0,
             "companies_fixed": 0,
@@ -572,7 +612,9 @@ class JobFinderAgent:
             if job is None:
                 continue
 
-            if result.description and len(result.description) > len(job.description or ""):
+            # Posting text comes only through is_better_text: a body replaces a
+            # fragment, an error page never replaces a body.
+            if is_better_text(result.description, job.description, job.title):
                 job.description = result.description
                 stats["described"] += 1
 
@@ -601,7 +643,8 @@ class JobFinderAgent:
                 if refine_stored(job, country):
                     stats["refined"] += 1
 
-            job.enriched_at = datetime.utcnow()
+            if url not in not_reached:
+                job.enriched_at = datetime.utcnow()
 
             # Closure is decided by the liveness module's own rules and applied
             # through its two-strike policy, so capture cannot retire a job on
@@ -828,24 +871,27 @@ class JobFinderAgent:
         kept its own query without this gate and re-created matches on 662 jobs
         that had no text, while Refresh withdrew them — two buttons, two answers.
         """
-        from app.config import MIN_DESCRIPTION_CHARS
-        complete = func.length(JobOpportunity.description) >= MIN_DESCRIPTION_CHARS
+        from app.services.posting_text import has_body, lacks_body
+        complete = has_body()
         query = self.db.query(JobOpportunity).filter(JobOpportunity.is_live == True, complete)
         if source_country:
             query = (query.join(JobSource, JobOpportunity.source_id == JobSource.id)
                      .filter(JobSource.country == source_country))
-        jobs = query.all()
         incomplete_ids = [r[0] for r in self.db.query(JobOpportunity.id).filter(
             JobOpportunity.is_live == True,
-            or_(JobOpportunity.description.is_(None), ~complete)).all()]
+            lacks_body()).all()]
         withdrawn = 0
         for i in range(0, len(incomplete_ids), 500):
             withdrawn += (self.db.query(JobMatch)
                           .filter(JobMatch.user_id == user_id,
                                   JobMatch.job_opportunity_id.in_(incomplete_ids[i:i + 500]))
                           .delete(synchronize_session=False))
-        if withdrawn:
-            self.db.commit()
+        # Always: a DELETE that matches nothing still takes SQLite's write lock, and it
+        # was then held through the scoring of every job. A capture started meanwhile
+        # died with "database is locked" (2026-12-03). Jobs load after the commit,
+        # which would otherwise expire each of them into its own query.
+        self.db.commit()
+        jobs = query.all()
         logger.info(f"Matching {len(jobs)} jobs for user {user_id} "
                     f"({len(incomplete_ids)} held back without full text, {withdrawn} matches withdrawn)")
         return jobs

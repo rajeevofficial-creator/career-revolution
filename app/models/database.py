@@ -2,7 +2,7 @@
 Database models for Career Revolution.
 """
 
-from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Boolean, ForeignKey
+from sqlalchemy import create_engine, Column, Integer, String, DateTime, Text, Boolean, ForeignKey, JSON
 from sqlalchemy.ext.declarative import declarative_base
 from sqlalchemy.orm import relationship, sessionmaker
 from app.utils.security import EncryptedText
@@ -365,6 +365,20 @@ class CareerSiteUrl(Base):
     checked_at = Column(DateTime, default=datetime.utcnow)
 
 
+class PortalRecipe(Base):
+    """How a source is read, learned by observation (portal_reader / portal_recipes)."""
+    __tablename__ = "portal_recipes"
+
+    source_id = Column(Integer, ForeignKey("job_sources.id"), primary_key=True)
+    status = Column(String(40), nullable=False)      # portal_reader.WORKING | REFUSED | …
+    spec = Column(JSON, nullable=True)               # how to replay it; only when working
+    evidence = Column(String(1000), nullable=True)   # what was observed
+    learned_at = Column(DateTime, default=datetime.utcnow)
+    last_ok_at = Column(DateTime, nullable=True)
+    last_count = Column(Integer, nullable=True)
+    failures = Column(Integer, default=0)            # consecutive replays that returned nothing
+
+
 class JobSource(Base):
     """Job sources (portals, company pages, boutique recruiters)."""
     __tablename__ = "job_sources"
@@ -609,6 +623,10 @@ class JobOpportunity(Base):
     # Scoring and LLM prompts should read `description_clean or description`.
     description_clean = Column(Text)
     boilerplate_pct = Column(Integer)   # how much was furniture, 0-100
+
+    # Why the text is not the posting's own body (posting_text.text_defect), or
+    # NULL when it is. Written by an ORM listener whenever the text changes.
+    text_defect = Column(String(20), index=True)
 
     refined_at = Column(DateTime, nullable=True)
     # NOTE: there is deliberately no score on this table. A JobOpportunity is a
@@ -1245,10 +1263,16 @@ if DATABASE_URL.startswith("sqlite") and not os.getenv("SKIP_AUTO_MIGRATE"):
             ("description_clean", "TEXT"),
             ("boilerplate_pct", "INTEGER"),
             ("refined_at", "DATETIME"),
+            ("text_defect", "VARCHAR(20)"),
         ]:
             try:
                 cursor.execute(f"ALTER TABLE job_opportunities ADD COLUMN {col} {col_type}")
                 print(f"INFO: Added missing database column: job_opportunities.{col}")
+                if col == "text_defect":
+                    # Until scripts/judge_posting_text.py judges every row, keep
+                    # the rule this column replaces (under 300 characters = held).
+                    cursor.execute("UPDATE job_opportunities SET text_defect = 'short_no_role' "
+                                   "WHERE length(coalesce(description, '')) < 300")
             except sqlite3.OperationalError:
                 pass  # Column already exists
 
@@ -1421,6 +1445,37 @@ def get_db():
         yield db
     finally:
         db.close()
+
+
+@_sa_event.listens_for(JobOpportunity, "before_insert")
+def _judge_new_text(mapper, connection, target):
+    from app.services.posting_text import text_defect
+    target.text_defect = text_defect(target.description, target.title)
+
+
+@_sa_event.listens_for(JobOpportunity, "before_update")
+def _on_text_change(mapper, connection, target):
+    """Re-judge changed text, and drop the copy derived from the old one.
+
+    New posting text invalidates the cleaned copy derived from the old one.
+
+    Scoring prefers `description_clean`. A row whose fragment was replaced by the
+    full posting would otherwise keep being scored on the fragment.
+    """
+    from sqlalchemy import inspect as _inspect
+    st = _inspect(target)
+    if st.attrs.description.history.has_changes() or st.attrs.title.history.has_changes():
+        from app.services.posting_text import text_defect
+        target.text_defect = text_defect(target.description, target.title)
+    if (st.attrs.description.history.has_changes()
+            and not st.attrs.description_clean.history.has_changes()):
+        target.description_clean = None
+        target.boilerplate_pct = None
+
+
+# active_history: an expired row must compare with its stored text, or rewriting
+# the same text would count as a change.
+_sa_event.listen(JobOpportunity.description, "set", lambda *a: None, active_history=True)
 
 
 @_sa_event.listens_for(JobApplication.auto_apply_log, "set", retval=True)

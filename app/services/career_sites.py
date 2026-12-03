@@ -48,7 +48,8 @@ from app.services.discovery_engine import SearchResult
 
 logger = logging.getLogger(__name__)
 
-from app.services.http_identity import browser_headers
+from app.services.http_identity import browser_headers, response_text
+from app.services.posting_text import best_body
 _TIMEOUT = 12
 _LOCALE_SEG = re.compile(r"^[a-z]{2}(?:[-_][A-Za-z]{2})?$")
 
@@ -446,7 +447,7 @@ def capture_successfactors(p: Platform, market: str, deadline: _Deadline, known:
         r = _get(s, f"{p.base}/search/?q=&locationsearch={quote_plus(market)}&startrow={startrow}")
         if not r:
             break
-        soup = BeautifulSoup(r.text, "html.parser")
+        soup = BeautifulSoup(response_text(r), "html.parser")
         rows = soup.select("tr.data-row")
         new = 0
         for row in rows:
@@ -483,7 +484,7 @@ def capture_successfactors(p: Platform, market: str, deadline: _Deadline, known:
     # RSS: the newest postings with full text, polled every run (incremental).
     r = None if deadline.passed else _get(s, f"{p.base}/services/rss/job/?locale=en_US&keywords=")
     if r:
-        items = re.findall(r"<item>(.*?)</item>", r.text, re.S)
+        items = re.findall(r"<item>(.*?)</item>", response_text(r), re.S)
         for it in items:
             def tag(name):
                 m = re.search(rf"<{name}>(?:<!\[CDATA\[)?(.*?)(?:\]\]>)?</{name}>", it, re.S)
@@ -603,7 +604,7 @@ def sitemap_job_urls(s: requests.Session, site_url: str, deadline: _Deadline,
     u = urlparse(site_url if "://" in site_url else "https://" + site_url)
     root = f"{u.scheme}://{u.netloc}"
     robots = _get(s, f"{root}/robots.txt")
-    queue = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", robots.text) if robots else []
+    queue = re.findall(r"(?im)^\s*sitemap:\s*(\S+)", response_text(robots)) if robots else []
     if not queue:
         queue = [f"{root}/sitemap.xml", f"{root}/sitemap_index.xml"]
     prefix = "/".join(x for x in u.path.split("/")[:3] if x)
@@ -620,8 +621,8 @@ def sitemap_job_urls(s: requests.Session, site_url: str, deadline: _Deadline,
         r = _get(s, sm)
         if not r:
             continue
-        locs = _locs(r.text)
-        if "<sitemapindex" in r.text:
+        locs = _locs(response_text(r))
+        if "<sitemapindex" in response_text(r):
             queue.extend(locs)
             continue
         jobs.extend(x for x in locs if looks_like_job_url(x))
@@ -731,6 +732,11 @@ def capture_sitemap(site_url: str, market: str, deadline: _Deadline, known: Set[
     report.tier = "sitemap_jsonld"
     known.preload(urls)
     todo = [u for u in urls if u not in known]
+    # Known postings are still in the sitemap: report them, or every one of them
+    # looks withdrawn and the source looks unproductive (City of Zurich: 462
+    # live jobs, all struck as absent, 2026-12-03).
+    still_listed = [SearchResult(title=t, url=u, snippet="", source="career_site:sitemap")
+                    for u, t in _known_titles([u for u in urls if u in known]).items()]
     skip = _remembered(todo, recheck_days)
     todo = [u for u in todo if u not in skip]
     parser = JobEnrichmentService()
@@ -745,12 +751,12 @@ def capture_sitemap(site_url: str, market: str, deadline: _Deadline, known: Set[
     for url, r in parallel_until(fetch, todo[:max_fetches], deadline, report):
         if not r:
             continue
-        countries = jsonld_countries(r.text)
+        countries = jsonld_countries(response_text(r))
         if not countries and local_site:
             # A site on the market's own domain that has never shown a foreign
             # job (a city, a canton, a Swiss SME): unknown location is not a
             # reason to exclude (§5 invariant 2). The page text is the body.
-            res = page_listing(r.text, url, company_hint, parser)
+            res = page_listing(response_text(r), url, company_hint, parser)
             if res:
                 results.append(res)
             continue
@@ -760,17 +766,18 @@ def capture_sitemap(site_url: str, market: str, deadline: _Deadline, known: Set[
         if market not in countries:
             memory.append((url, source_id, "out_of_market", countries[0]))
             continue
-        e = parser._from_jsonld(r.text)
-        title = next((str(n.get("title")).strip() for n in jsonld_postings(r.text) if n.get("title")), None)
+        e = parser._from_jsonld(response_text(r))
+        title = next((str(n.get("title")).strip() for n in jsonld_postings(response_text(r)) if n.get("title")), None)
         results.append(SearchResult(
             title=title or "Unknown",
             company=e.company or company_hint, url=url, snippet=e.location or "",
-            source="career_site:sitemap", location=e.location, description=e.description,
+            source="career_site:sitemap", location=e.location,
+            description=best_body(e.description, parser._readable_text(response_text(r)), title),
             posted_at=e.posted_at))
     if len(todo) > max_fetches and not deadline.passed:
         report.stop_reason = f"page cap ({len(todo) - max_fetches} left for the next run)"
     _remember(memory)
-    return results
+    return results + still_listed
 
 
 #: The market's own country-code top-level domain.
@@ -896,15 +903,20 @@ def employer_from_source_name(name: Optional[str]) -> Optional[str]:
 # ── Entry point ─────────────────────────────────────────────────────────────
 
 def _known_urls(urls: List[str]) -> Set[str]:
-    """Which of these posting URLs are already in the catalogue (one IN query per 500)."""
+    """Which of these posting URLs are already in the catalogue."""
+    return set(_known_titles(urls))
+
+
+def _known_titles(urls: List[str]) -> Dict[str, str]:
+    """{url: stored title} for the URLs already in the catalogue (one IN query per 500)."""
     if not urls:
-        return set()
+        return {}
     from app.models.database import SessionLocal, JobOpportunity
     db = SessionLocal()
     try:
-        out: Set[str] = set()
+        out: Dict[str, str] = {}
         for i in range(0, len(urls), 500):
-            out.update(u for (u,) in db.query(JobOpportunity.application_url).filter(
+            out.update((u, t) for u, t in db.query(JobOpportunity.application_url, JobOpportunity.title).filter(
                 JobOpportunity.application_url.in_(urls[i:i + 500])))
         return out
     finally:
@@ -927,7 +939,7 @@ def capture_career_site(source_name: str, url: str, market_hint: str, company_hi
         page = None if (workday_from_url(url) or smartrecruiters_from_url(url)) else _get(s, url)
         # Detect on the address the site actually answered from: group.schindler.com
         # redirects to job.schindler.com, where the platform lives.
-        platform = detect_platform(page.url if page else url, page.text if page else None)
+        platform = detect_platform(page.url if page else url, response_text(page) if page else None)
         report.platform = platform.name if platform else None
         known = _KnownSet()
         if platform and platform.name == "workday":
